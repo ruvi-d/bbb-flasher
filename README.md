@@ -2,8 +2,10 @@
 
 Flashes a disk image onto the **eMMC of BeagleBone Black boards over
 Ethernet**, with no SD card. Any whole-disk image that boots a BBB from
-its eMMC works, such as our Yocto `core-image-minimal` build, within the
-size limits under [Stage an image](#stage-an-image).
+its eMMC works, such as our Yocto `core-image-minimal` build, as long as
+it fits on the eMMC (see [Stage an image](#stage-an-image)). The board
+streams the image and writes it as it arrives, so its size isn't limited by
+the board's RAM.
 
 The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
 
@@ -11,24 +13,43 @@ The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
 Host PC
  ├─ server container (dnsmasq): DHCP + TFTP on the flashing NIC
  │     tftproot/netflash.scr          U-Boot script made by stage.sh
- │     tftproot/bbb-<crc32>.img.gz    the image, named by its CRC
+ │     tftproot/recovery/flasher/     flasher kernel, DTB and initramfs
+ ├─ http container (httpd.py): HTTP on the flashing NIC's address
+ │     tftproot/flash-<crc32>.sh      flash script made by stage.sh
+ │     tftproot/bbb-<crc32>.img.zst   the image, named by its CRC
+ │     POST /report → logs/flash-reports.log
  └─ usb-station container (snagrecover)
           │ 1. board ROM (USB boot) ← recovery u-boot-spl.bin ← recovery u-boot.img
           ▼
 BBB: recovery U-Boot in RAM
           │ 2. dhcp → tftp netflash.scr → source       (over the RJ45 port)
-          │ 3. tftp bbb-<crc32>.img.gz → gzwrite eMMC → read back → crc32 -v
-          │ 4. NETFLASH-OK → reset into the new image  (any failure: NETFLASH-FAIL, halt)
+          │ 3. tftp flasher kernel + DTB + initramfs → bootz
+          ▼
+BBB: flasher Linux in RAM (busybox initramfs)
+          │ 4. wget flash-<crc32>.sh → run it
+          │ 5. wget bbb-<crc32>.img.zst | zstd -d > eMMC → read back → md5
+          │ 6. NETFLASH-OK → report → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-You supply two things to `stage.sh`: the image, and a directory with the
-**recovery U-Boot** (`u-boot-spl.bin` and `u-boot.img`) that the USB station
-loads into RAM to run the flash. The recovery U-Boot is independent of the
-image: the same one flashes any image. Ours comes from `meta-hockey` in
-[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky), which puts
-it in `tmp/deploy/images/beaglebone-yocto/recovery/`.
+You supply two things to `stage.sh`: the image, and a **recovery
+directory** that holds the recovery U-Boot (`u-boot-spl.bin` and
+`u-boot.img`), which the USB station loads into RAM, and the **flasher**
+(`flasher/zImage`, `flasher/am335x-boneblack.dtb` and
+`flasher/initramfs.cpio.zst`), which the recovery U-Boot boots to write the
+eMMC. Both are independent of the image: the same ones flash any image.
+Ours come from `meta-hockey` in
+[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky)
+(`u-boot-recovery` and `bbb-flasher-boot`, built with
+`core-image-minimal`), which puts them in
+`tmp/deploy/images/beaglebone-yocto/recovery/`.
+
+The flasher is the machine's own kernel with a busybox + zstd initramfs.
+Its `/init` only fetches the flash script named on the kernel command line
+and runs it. All the flash logic is in that script, rendered by `stage.sh`
+from `flash.sh.in`, so changing how boards are flashed needs no Yocto
+rebuild.
 Production boards run a stock U-Boot, so every re-flash goes through
 recovery: S2 at power-on, or the no-button wipe below.
 
@@ -44,16 +65,19 @@ bootloader on the eMMC prints plain `2026.01`.
 | File | What it does | Root? |
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP container | **sudo** |
-| `stage.sh` | Puts an image and the recovery U-Boot into `tftproot/`, with a `netflash.scr` made for that image | no |
-| `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to one gzip member and computes its CRCs | |
+| `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
+| `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to zstd (copied if it already is) and computes its CRC32 and MD5 | |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
-| `bbb-flasher.conf` | Shared settings: LAN addresses, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image and recovery U-Boot (arguments to `stage.sh`). | |
-| `netflash.cmd.in` | Template for the U-Boot flashing script | |
+| `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image and recovery U-Boot (arguments to `stage.sh`). | |
+| `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
+| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, report | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
-| `server/`, `usb-station/`, `docker-compose.yml` | The two containers | |
+| `server/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
+| `server/`, `usb-station/`, `docker-compose.yml` | The three containers (`server` and `http` share one image) | |
 
 Runtime output is gitignored: `tftproot/`, `state/` (rendered dnsmasq config
-and DHCP leases) and `logs/`.
+and DHCP leases) and `logs/` (station logs, and `flash-reports.log` with one
+line per flashed board).
 
 ## Prerequisites
 
@@ -63,8 +87,8 @@ and DHCP leases) and `logs/`.
   firewall with `iptables` rules (which also covers ufw) and with firewalld's
   `trusted` zone. A host firewall written directly in nftables isn't
   handled: an accept in the iptables table doesn't override a drop in
-  another nftables table, so allow UDP 67 and 69 on the flashing NIC there
-  yourself.
+  another nftables table, so allow UDP 67 and 69 and TCP 8080
+  (`BBB_HTTP_PORT`) on the flashing NIC there yourself.
 - A **dedicated NIC and switch** for the flashing LAN, with only BBBs on it.
   You name that NIC when starting `setup.sh`; there is no default.
 - Internet access for the first image build. snagboot is installed from
@@ -78,25 +102,29 @@ and DHCP leases) and `logs/`.
 
 ```sh
 ip -br link                  # find the flashing LAN NIC, e.g. enp9s0u1u4u4
-sudo ./setup.sh start <iface>  # 192.168.77.1/24 on it, DHCP .100-.199, start dnsmasq
-./setup.sh status            # interface, containers, leases, TFTP root
-docker logs -f bbb-flash-server
+sudo ./setup.sh start <iface>  # 192.168.77.1/24 on it, DHCP .100-.199, start dnsmasq + HTTP
+./setup.sh status            # interface, containers, leases, TFTP root, last results
+docker logs -f bbb-flash-server  # DHCP and TFTP
+docker logs -f bbb-flash-http    # flash script and image downloads, results
 sudo ./setup.sh stop         # undo everything (IP, firewall rules, containers)
 ```
 
 `setup.sh start <iface>` does the following:
 - sets the static IP and tells NetworkManager to leave the NIC alone;
-- inserts `INPUT` accepts for UDP 67/69 plus established traffic on that NIC
-  only, ahead of ufw;
+- inserts `INPUT` accepts for UDP 67/69, TCP 8080 (`BBB_HTTP_PORT`) and
+  established traffic on that NIC only, ahead of ufw;
 - moves the NIC to firewalld's `trusted` zone if firewalld runs;
 - renders `server/dnsmasq.conf.template` into `state/dnsmasq.conf`, then
-  starts the `bbb-flash-server` container with host networking.
+  starts the `bbb-flash-server` (dnsmasq) and `bbb-flash-http` containers
+  with host networking. The HTTP server listens on 192.168.77.1 only, not on
+  the host's other networks.
 
 Nothing is routed or NATed. Boards get no default route and no DNS.
 
 Nothing survives a host reboot: the IP, the firewall openings and the
 NetworkManager setting are runtime-only, and the server container has no
-restart policy, so dnsmasq doesn't come back on its own either. After a
+restart policy, so dnsmasq and the HTTP server don't come back on their own
+either. After a
 reboot, run `sudo ./setup.sh start <iface>` again.
 
 `start` and `stop` also hand `state/` and `logs/` back to the user who ran
@@ -112,46 +140,56 @@ Both are required. For example, our Yocto build:
 
 ```sh
 D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
-./stage.sh $D/recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.gz
+./stage.sh $D/recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
 ```
 
-or any other image, with the same recovery U-Boot:
+or any other image, with the same recovery directory:
 
 ```sh
 ./stage.sh $D/recovery ~/Downloads/some-bbb-image.img.xz
 ```
 
-- `<recovery-dir>` must hold `u-boot-spl.bin` and `u-boot.img`. They are
-  copied to `tftproot/recovery/` with `recovery.yaml`.
+- `<recovery-dir>` must hold `u-boot-spl.bin` and `u-boot.img`, copied to
+  `tftproot/recovery/` with `recovery.yaml`, and `flasher/zImage`,
+  `flasher/am335x-boneblack.dtb` and `flasher/initramfs.cpio.zst`, copied to
+  `tftproot/recovery/flasher/`.
 - `<image>` is written to the eMMC from sector 0, so it must be a
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
-  tarball. It can be raw (`.img`, `.wic`, ...), gzip, xz, bzip2 or zstd, or
+  tarball. It can be raw (`.img`, `.wic`, ...), zstd, gzip, xz or bzip2, or
   a zip holding just the image. The format is detected from the contents,
   and symlinks are followed. qcow2, VMDK, Android sparse and lz4 images are
   refused with the command to convert them.
 
-U-Boot's `gzwrite` takes one gzip member, so a single-member gzip is copied
-as is and anything else is recompressed, which takes a while for a large
-image. The result is `tftproot/bbb-<crc32>.img.gz`, named by the
-CRC32 of the raw image. `netflash.scr` gets that name, the sizes, and one
-read-back-and-CRC step for each 256 MiB of the raw image. The conversion and
-`mkimage` run inside the server image, so the host needs no
+The board decompresses with zstd as it writes, so a zstd image (such as
+Yocto's `.wic.zst`) is copied as is, in seconds, and anything else is
+recompressed to zstd, which takes a while for a large image. The result is
+`tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image, next to
+`tftproot/flash-<crc32>.sh`, the flash script for it, which holds the raw
+size and MD5. `netflash.scr` names that flash script. The conversion,
+digests and `mkimage` run inside the server image, so the host needs no
 `u-boot-tools`, `xz` or `zstd`. The image is rebuilt if its Dockerfile
 changed.
 
-Limits, from the board's 512 MiB of RAM and its eMMC:
-- **gzip-compressed image at most 400 MiB.** The board fetches it whole
-  into RAM before writing. `stage.sh` refuses a bigger one. This is the
-  size after recompression: xz and zstd compress better than gzip, so an
-  `.img.xz` near the limit may not fit.
-- **Raw image no bigger than the eMMC** (about 3.5 GiB on a 4 GB BBB,
-  half that on the 2 GB rev B). `stage.sh` warns above 3.5 GiB. On a board
-  where it doesn't fit, the write fails with `NETFLASH-FAIL`.
+The only limit is the eMMC: the **raw image must fit on it** (about 3.5 GiB
+on a 4 GB BBB, half that on the 2 GB rev B). `stage.sh` warns above
+3.5 GiB, and the flash script refuses an image bigger than the board's
+eMMC before writing anything (`NETFLASH-FAIL`).
 
 `stage.sh` can run while boards are flashing. Every file is renamed into
-place, the image before the script, so nothing is ever served half-copied.
-The image the previous `netflash.scr` named is kept, so a board that fetched
-the old script just before still finds its image. Older images are removed.
+place, the image first, then the flash script, then `netflash.scr`, so
+nothing is ever served half-copied or names a file that isn't there yet.
+The image and flash script the previous `netflash.scr` named are kept, so a
+board that fetched the old script just before still finds them. Older ones
+are removed.
+
+### Changing how boards are flashed
+
+Edit `flash.sh.in` and run `stage.sh` again. It is a busybox `sh` script,
+filled in with the image's name, size and digests (`@...@`), and the next
+board that enters recovery runs it. The flasher's busybox is minimal: no
+`blockdev`, `devmem`, `head -c` or `dd` flags beyond `bs`, `count`, `skip`
+and `seek`. It halts on any failure and must never return or reboot after a
+partial write.
 
 ## Flash boards
 
@@ -174,13 +212,16 @@ Then put the board into USB boot mode in one of two ways.
 1. Connect Ethernet.
 2. Hold S2, the button near the SD slot, and plug the mini-USB into the
    host. Release S2 after a second.
-3. The station logs `RECOVERED` within about 10 s. Netflash then takes about
-   20 s for our 25 MB image (TFTP at about 3 MiB/s, then write and verify);
-   bigger images take longer: TFTP time for the `.img.gz`, plus writing
-   and reading back the raw image.
+3. The station logs `RECOVERED` within about 10 s. The recovery U-Boot then
+   fetches the flasher over TFTP (about 12 MiB at about 3 MiB/s) and boots
+   it, and the flasher streams, writes and verifies the image. Measured on a
+   4 GB BBB: about 30 s from `RECOVERED` to `NETFLASH-OK` for our 75 MiB
+   core-image-minimal (24 MiB as zstd), and about 2.5 minutes for a 675 MiB
+   image that didn't compress (624 MiB as zstd, written in 119 s, verified
+   in 27 s). The flash script prints progress every 15 s.
 4. At `NETFLASH-OK`, with all four USR LEDs on, **unplug and replug USB** to
    boot the eMMC. The board was strapped for USB boot, so it doesn't reset
-   by itself.
+   by itself. `logs/flash-reports.log` gets a line for the board.
 
 **No button: wipe the boot area from Linux.** Use this when you can log in
 to the board. Check that `mmcblk1` is the eMMC first.
@@ -202,13 +243,16 @@ ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@192.168.77.
 
 With no MLO and no partition table, the ROM falls through UART0 and then
 USB0, and the running station picks the board up. Netflash sees the
-eMMC-first strapping and resets straight into the new image. If anything
+eMMC-first strapping (U-Boot reads SYSBOOT and passes it to the flasher as
+`bbbflash.sysboot`) and resets straight into the new image. If anything
 fails, the board is still recoverable with S2 + USB.
 
 A board that stalls **before** the recovery U-Boot runs (for example in
 SPL) is reset by the ROM watchdog after about 4 minutes, which retries the
 whole sequence. A `NETFLASH-FAIL` halt is different: the recovery U-Boot
-keeps the watchdog fed, so the board stays halted until you power-cycle it.
+keeps the watchdog fed, and the flasher kernel's watchdog driver keeps it
+from firing (checked: the flasher ran for minutes without a reset), so the
+board stays halted until you power-cycle it.
 
 A board with a truly blank eMMC behaves like the no-button case: just plug
 it in.
@@ -217,10 +261,21 @@ it in.
 
 | LEDs / console | Meaning |
 |---|---|
-| USR0 on, `== netflash <image> <date> ==` | netflash running |
-| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified; resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | fetch, write or verify failed (or the image doesn't fit the eMMC); the board halts on purpose and the eMMC may be partly written. Power-cycle into recovery (S2 + USB) to retry. |
+| USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
+| USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
+| USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
+| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC); resets by itself, or asks for a power-cycle (S2 path) |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose and the eMMC may be partly written. Power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
+
+In the flasher, the LEDs need the kernel's LED class (`meta-hockey`'s
+`bbb-leds.cfg` enables it). Without it, the U-Boot steps still light USR0,
+but `NETFLASH-OK` and `NETFLASH-FAIL` show only on the console and in
+`logs/flash-reports.log`.
+
+Every flasher result, OK or FAIL, is also POSTed to the host and appended
+to `logs/flash-reports.log`, one line per board with its MAC, image, CRC,
+duration, eMMC size and message. `./setup.sh status` shows the last ten.
 
 ## Troubleshooting
 
@@ -240,6 +295,17 @@ it in.
 - **No `ROM gadget appeared` line.** The board isn't in USB boot mode: S2
   wasn't held at power-on, or the eMMC still boots. Look at the serial
   console, and check `lsusb` for `0451:6141`.
+- **`netflash: fetching http://… failed, retrying`, then `NETFLASH-FAIL`.**
+  The flasher booted but can't reach the HTTP server. Check that
+  `bbb-flash-http` runs (`./setup.sh status`, `docker logs bbb-flash-http`)
+  and that the firewall rule for TCP 8080 is present
+  (`sudo iptables -S INPUT | grep <iface>`). After changing
+  `BBB_HTTP_PORT`, run `stage.sh` again: the port is in `netflash.scr`.
+- **`NETFLASH-FAIL … could not fetch or boot the flasher`.** The recovery
+  U-Boot couldn't TFTP `recovery/flasher/*` (run `stage.sh` with a recovery
+  dir that has `flasher/`), or `bootz` failed (see the lines before it).
+- **`no eMMC found`.** The flasher kernel saw no `mmcblk` of type `MMC`. Look
+  for `mmcblk` lines in the kernel log on the console.
 - **The board never gets a lease.** Check `docker logs bbb-flash-server` and
   `./setup.sh status`. The NIC must have 192.168.77.1, and the firewall rules
   must be present (`sudo iptables -S INPUT | grep <iface>`).
@@ -251,7 +317,9 @@ it in.
 ## Security
 
 Our Yocto image allows **root SSH with an empty password**, and dnsmasq
-answers every DHCP client on the flashing NIC. Whoever controls DHCP/TFTP on
-that LAN controls what gets written to a board in recovery. Keep the
+answers every DHCP client on the flashing NIC. Whoever controls DHCP, TFTP
+or HTTP on that LAN controls what gets written to a board in recovery: the
+flasher runs whatever flash script it is served, as root. The HTTP server
+listens only on the flashing NIC's address and serves only `tftproot/`. Keep the
 flashing LAN physically separate from every other network. `setup.sh`
 refuses to run on the NIC that carries the host's default route.

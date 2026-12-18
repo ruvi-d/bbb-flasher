@@ -8,8 +8,8 @@
 # Loads <tftp-root>/recovery/{u-boot-spl.bin,u-boot.img} (put there by
 # stage.sh) into any board that shows up in USB boot mode: S2 held while
 # plugging in the mini-USB, or a blank eMMC (ROM falls through to USB0).
-# The recovery U-Boot then fetches netflash.scr from the flashing LAN, so
-# "sudo ./setup.sh start <iface>" must be running too.
+# The recovery U-Boot then fetches netflash.scr from the flashing LAN and
+# boots the flasher, so "sudo ./setup.sh start <iface>" must be running too.
 #
 # ONLY ONE BOARD AT A TIME may be in USB boot mode: snagrecover uses fixed
 # IPs and ports. Plug in the next board after the previous one logged
@@ -35,7 +35,8 @@ esac
 BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
-export BBB_TFTP_ROOT SNAGBOOT_VERSION
+# docker compose interpolates the whole file, the http service included.
+export BBB_TFTP_ROOT SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
 # The station runs as root; it chowns its logs to this user.
 BBB_UID="$(id -u)" BBB_GID="$(id -g)"
 export BBB_UID BBB_GID
@@ -44,10 +45,12 @@ if [ ! -f "$BBB_TFTP_ROOT/recovery/recovery.yaml" ]; then
 	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <image> first" >&2
 	exit 1
 fi
-if [ "$(docker inspect -f '{{.State.Running}}' bbb-flash-server 2>/dev/null)" != "true" ]; then
-	echo "WARNING: DHCP/TFTP server is not running; recovered boards will wait for it." >&2
-	echo "         Start it with: sudo ./setup.sh start <iface>" >&2
-fi
+for c in bbb-flash-server bbb-flash-http; do
+	if [ "$(docker inspect -f '{{.State.Running}}' $c 2>/dev/null)" != "true" ]; then
+		echo "WARNING: $c is not running, so recovered boards can't flash." >&2
+		echo "         Start it with: sudo ./setup.sh start <iface>" >&2
+	fi
+done
 
 mkdir -p "$BBB_DIR/logs"
 cd "$BBB_DIR"

@@ -1,38 +1,41 @@
 #!/bin/sh
-# Stage a disk image and the recovery bootloaders into the TFTP root served
-# by the flashing LAN.
+# Stage a disk image, the recovery bootloaders and the flasher into the
+# TFTP/HTTP root served on the flashing LAN.
 #
 # Usage: ./stage.sh [-h] <recovery-dir> <image> [tftp-root]
 #
-#   <recovery-dir>  directory holding the recovery U-Boot that the USB
-#                   station loads into RAM: u-boot-spl.bin and u-boot.img
-#                   (Yocto: .../tmp/deploy/images/beaglebone-yocto/recovery)
+#   <recovery-dir>  directory holding what the USB station and netflash.scr
+#                   load (Yocto: .../tmp/deploy/images/beaglebone-yocto/recovery):
+#                     u-boot-spl.bin, u-boot.img     recovery U-Boot
+#                     flasher/zImage, flasher/am335x-boneblack.dtb,
+#                     flasher/initramfs.cpio.zst     flasher kernel + initramfs
 #   <image>         whole-disk image to write to the eMMC from sector 0:
-#                   raw (.img, .wic, ...), or compressed with gzip, xz, bzip2
-#                   or zstd, or a zip holding just that file. The format is
+#                   raw (.img, .wic, ...), or compressed with zstd, gzip, xz
+#                   or bzip2, or a zip holding just that file. The format is
 #                   told by its contents, not its name. Symlinks are followed.
 #   [tftp-root]     defaults to BBB_TFTP_ROOT from bbb-flasher.conf
 #
-# Limits: the image, compressed with gzip, must be at most 400 MiB, since
-# the board fetches it whole into RAM before writing; the raw image must
-# fit on the eMMC (about 3.5 GiB on a 4 GB BBB).
+# The board streams the image over HTTP and writes it as it arrives, so the
+# only limit is the eMMC: the raw image must fit (about 3.5 GiB on a 4 GB BBB).
 #
 # Produces in <tftp-root>:
-#   bbb-<crc32>.img.gz         the image as one gzip member (copied if it
-#                              already is one, recompressed otherwise), named
-#                              by the CRC32 of its raw contents
-#   netflash.scr               netflash.cmd.in filled in for this image, mkimage'd
+#   bbb-<crc32>.img.zst        the image as zstd (copied if it already is,
+#                              recompressed otherwise), named by the CRC32
+#                              of its raw contents
+#   flash-<crc32>.sh           flash.sh.in filled in for this image (HTTP)
+#   netflash.scr               netflash.cmd.in filled in, mkimage'd (TFTP)
 #   netflash.cmd               the same script as text, for reference
 #   recovery/u-boot-spl.bin    first stage for the USB station
 #   recovery/u-boot.img
 #   recovery/recovery.yaml
+#   recovery/flasher/{zImage,am335x-boneblack.dtb,initramfs.cpio.zst}
 #
-# Safe to run while boards are flashing: the image the previous netflash.scr
-# names is kept, so a board that already fetched that script still finds
-# its image. Older bbb-*.gz images are removed.
+# Safe to run while boards are flashing: the image and flash script the
+# previous netflash.scr names are kept, so a board that already fetched that
+# script still finds them. Older ones are removed.
 #
-# The conversion, CRCs and mkimage run inside the bbb-flasher-server image,
-# so the host needs only docker. No root needed.
+# The conversion, digests and mkimage run inside the bbb-flasher-server
+# image, so the host needs only docker. No root needed.
 set -eu
 
 usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1\}//'; }
@@ -48,32 +51,40 @@ BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
 REC="$1"
 IMG="$2"
 TFTP="${3:-$BBB_TFTP_ROOT}"
+FLASHER_FILES="zImage am335x-boneblack.dtb initramfs.cpio.zst"
 
 # --- host side: re-run this script inside the toolbox container ----------
 if [ -z "${BBB_STAGE_INNER:-}" ]; then
 	[ -e "$REC" ] || die "recovery dir '$REC' not found"
-	[ -d "$REC" ] || die "'$REC' is not a directory: give the directory holding u-boot-spl.bin and u-boot.img (recovery dir first, image second)"
+	[ -d "$REC" ] || die "'$REC' is not a directory: give the recovery dir first, the image second"
 	for f in u-boot-spl.bin u-boot.img; do
 		[ -f "$REC/$f" ] || die "$REC/$f not found: the recovery dir must hold u-boot-spl.bin and u-boot.img"
 	done
+	for f in $FLASHER_FILES; do
+		[ -f "$REC/flasher/$f" ] || die "$REC/flasher/$f not found: the recovery dir must hold the flasher
+(flasher/zImage, flasher/am335x-boneblack.dtb, flasher/initramfs.cpio.zst).
+In Yocto, meta-hockey's bbb-flasher-boot recipe deploys it (bitbake core-image-minimal builds it)."
+	done
 	[ -e "$IMG" ] || die "image '$IMG' not found"
 	[ -f "$IMG" ] || die "image '$IMG' is not a regular file"
+	case "$BBB_HTTP_PORT" in ''|*[!0-9]*) die "BBB_HTTP_PORT must be a number, got '$BBB_HTTP_PORT'" ;; esac
 	REC="$(cd "$REC" && pwd)"
 	IMG="$(readlink -f "$IMG")"
-	# Only for display, in the U-Boot script: keep it to characters that
-	# need no quoting in sed or hush.
+	# Only for display, in the U-Boot and flash scripts: keep it to
+	# characters that need no quoting in sed, hush or sh.
 	NAME="$(basename "$IMG" | tr -c 'A-Za-z0-9._+\n-' '_')"
 	mkdir -p "$TFTP"
 	TFTP="$(cd "$TFTP" && pwd)"
-	# Cheap when nothing changed; picks up Dockerfile changes (e.g. zstd).
+	# Cheap when nothing changed; picks up Dockerfile changes.
 	# The classic builder ignores -q, so the output is shown only on failure.
 	if ! out="$(cd "$BBB_DIR" && BBB_TFTP_ROOT="$TFTP" SNAGBOOT_VERSION="$SNAGBOOT_VERSION" \
+		BBB_HOST_IP="$BBB_HOST_IP" BBB_HTTP_PORT="$BBB_HTTP_PORT" \
 		docker compose build -q server 2>&1)"; then
 		echo "$out" >&2
 		die "Building the bbb-flasher-server image failed"
 	fi
 	docker run --rm --user "$(id -u):$(id -g)" \
-		-e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" \
+		-e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" -e BBB_HTTP_PORT="$BBB_HTTP_PORT" \
 		-v "$BBB_DIR:/work:ro" -v "$REC:/recovery:ro" -v "$IMG:/image:ro" -v "$TFTP:/tftp" \
 		--entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /image /tftp
 	echo "Staged in $TFTP"
@@ -85,83 +96,108 @@ NAME="${BBB_IMAGE_NAME:-image}"
 for f in u-boot-spl.bin u-boot.img; do
 	[ -s "$REC/$f" ] || die "$REC/$f is missing or empty"
 done
+for f in $FLASHER_FILES; do
+	[ -s "$REC/flasher/$f" ] || die "$REC/flasher/$f is missing or empty"
+done
 # u-boot.img is a legacy uImage or a FIT; anything else is probably the
 # wrong file (MLO, u-boot.bin, ...).
 case "$(od -An -tx1 -N4 "$REC/u-boot.img" | tr -d ' \n')" in
 	27051956|d00dfeed) ;;
 	*) echo "WARNING: $REC/u-boot.img is neither a uImage nor a FIT image" >&2 ;;
 esac
+# An ARM zImage has 0x016f2818 at offset 0x24; the initramfs must be zstd.
+[ "$(od -An -tx4 -j36 -N4 "$REC/flasher/zImage" | tr -d ' \n')" = 016f2818 ] ||
+	echo "WARNING: $REC/flasher/zImage is not an ARM zImage" >&2
+[ "$(od -An -tx1 -N4 "$REC/flasher/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
+	echo "WARNING: $REC/flasher/initramfs.cpio.zst is not zstd-compressed" >&2
 
-mkdir -p "$TFTP/recovery"
+mkdir -p "$TFTP/recovery/flasher"
 tmp="$TFTP/.stage.$$"
 mkdir "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Image:  $NAME"
-# Raw size, raw CRC32, gzip size and the read-back lines for @VERIFY@.
-OUT="$(python3 -I "$BBB_DIR/prepare-image.py" "$IMG" "$tmp/image.gz" "$tmp/verify.cmd")" ||
+OUT="$(python3 -I "$BBB_DIR/prepare-image.py" "$IMG" "$tmp/image.zst")" ||
 	die "Could not prepare $NAME"
 set -- $OUT
-SIZE=$1 CRC=$2 GZSIZE=$3 PARTS=$4 FORMAT=$5 HOW=$6
-FILE="bbb-$CRC.img.gz"
+SIZE=$1 CRC=$2 MD5=$3 ZSIZE=$4 FORMAT=$5 HOW=$6
+FILE="bbb-$CRC.img.zst"
+SCRIPT="flash-$CRC.sh"
 
 if [ "$SIZE" -gt $((3584 * 1024 * 1024)) ]; then
 	echo "WARNING: raw image is $((SIZE / 1024 / 1024)) MiB, more than a 4 GB BBB eMMC holds" >&2
-	echo "         (about 3.5 GiB). netflash will fail on boards where it doesn't fit." >&2
+	echo "         (about 3.5 GiB). The flasher refuses it on boards where it doesn't fit." >&2
 fi
 
 STAMP="$(date -u -r "$IMG" '+%Y-%m-%dT%H:%M:%SZ')"
-sed -e "s/@CRC@/$CRC/g" \
-    -e "s/@FILE@/$FILE/g" \
-    -e "s/@SIZE_H@/$((SIZE / 1024 / 1024)) MiB/g" \
-    -e "s/@GZ_H@/$((GZSIZE / 1024 / 1024)) MiB/g" \
-    -e "s/@PARTS@/$PARTS/g" \
-    -e "s/@IMAGE@/$NAME/g" \
-    -e "s/@STAMP@/$STAMP/g" \
-    -e "/^@VERIFY@\$/r $tmp/verify.cmd" \
-    -e "/^@VERIFY@\$/d" \
-    "$BBB_DIR/netflash.cmd.in" > "$tmp/netflash.cmd"
-if grep -q '@[A-Z_]*@' "$tmp/netflash.cmd"; then
-	echo "unfilled placeholder in netflash.cmd:" >&2
-	grep -n '@[A-Z_]*@' "$tmp/netflash.cmd" >&2
-	exit 1
-fi
+render() {
+	sed -e "s/@CRC@/$CRC/g" \
+	    -e "s/@MD5@/$MD5/g" \
+	    -e "s/@FILE@/$FILE/g" \
+	    -e "s/@SIZE@/$SIZE/g" \
+	    -e "s/@SIZE_H@/$((SIZE / 1024 / 1024)) MiB/g" \
+	    -e "s/@ZST_H@/$((ZSIZE / 1024 / 1024)) MiB/g" \
+	    -e "s/@HTTP_PORT@/$BBB_HTTP_PORT/g" \
+	    -e "s/@IMAGE@/$NAME/g" \
+	    -e "s/@STAMP@/$STAMP/g" \
+	    "$1" > "$2"
+	if grep -q '@[A-Z_]*@' "$2"; then
+		echo "unfilled placeholder in $(basename "$1"):" >&2
+		grep -n '@[A-Z_]*@' "$2" >&2
+		exit 1
+	fi
+}
+render "$BBB_DIR/netflash.cmd.in" "$tmp/netflash.cmd"
+render "$BBB_DIR/flash.sh.in" "$tmp/$SCRIPT"
+sh -n "$tmp/$SCRIPT" || die "rendered $SCRIPT has a syntax error"
 mkimage -A arm -O linux -T script -C none -n "netflash $STAMP" \
 	-d "$tmp/netflash.cmd" "$tmp/netflash.scr" >/dev/null
 
-# The image the live netflash.scr names (empty if none): a board may have
-# fetched that script already and still need it.
+# The CRC the live netflash.scr names (empty if none): a board may have
+# fetched that script already and still need its flash script and image.
 PREV=""
 if [ -f "$TFTP/netflash.scr" ]; then
-	PREV="$(sed -n 's/.*tftp ${loadaddr} \(bbb[^ ;]*\.gz\).*/\1/p' "$TFTP/netflash.scr" | head -n 1)"
+	PREV="$(grep -oE '(flash|bbb)-[0-9a-f]{8}' "$TFTP/netflash.scr" | head -n 1 | sed 's/.*-//')" || true
 fi
 
 # Everything is staged in $tmp (same filesystem) and renamed into place, so
-# dnsmasq and the USB station never serve a half-copied file.
-mkdir "$tmp/recovery"
+# dnsmasq, the HTTP server and the USB station never serve a half-copied file.
+mkdir "$tmp/recovery" "$tmp/flasher"
 cp "$REC/u-boot-spl.bin" "$REC/u-boot.img" "$BBB_DIR/recovery.yaml" "$tmp/recovery/"
-chmod 0644 "$tmp/image.gz" "$tmp/netflash.scr" "$tmp/netflash.cmd" "$tmp"/recovery/*
+for f in $FLASHER_FILES; do cp "$REC/flasher/$f" "$tmp/flasher/"; done
+chmod 0644 "$tmp/image.zst" "$tmp/$SCRIPT" "$tmp/netflash.scr" "$tmp/netflash.cmd" \
+	"$tmp"/recovery/* "$tmp"/flasher/*
 for f in u-boot-spl.bin u-boot.img recovery.yaml; do
 	mv -f "$tmp/recovery/$f" "$TFTP/recovery/$f"
 done
-# Image first, script last: the script must never name an image that isn't
-# there yet.
-mv -f "$tmp/image.gz" "$TFTP/$FILE"
+for f in $FLASHER_FILES; do
+	mv -f "$tmp/flasher/$f" "$TFTP/recovery/flasher/$f"
+done
+# Image, then flash script, then netflash.scr: nothing may name a file that
+# isn't there yet.
+mv -f "$tmp/image.zst" "$TFTP/$FILE"
+mv -f "$tmp/$SCRIPT" "$TFTP/$SCRIPT"
 mv -f "$tmp/netflash.scr" "$TFTP/netflash.scr"
 mv -f "$tmp/netflash.cmd" "$TFTP/netflash.cmd"
 
-# Keep the new image and the one the previous script named; drop the rest
-# (bbb*.wic.gz: names from before images could be any format).
-for f in "$TFTP"/bbb-*.img.gz "$TFTP"/bbb*.wic.gz; do
+# Keep this image's files and those the previous script named; drop the
+# rest, including gzip images from the old U-Boot gzwrite flasher.
+for f in "$TFTP"/bbb-*.img.zst "$TFTP"/flash-*.sh "$TFTP"/bbb-*.img.gz "$TFTP"/bbb*.wic.gz; do
 	[ -e "$f" ] || continue
 	n="$(basename "$f")"
-	[ "$n" = "$FILE" ] || [ "$n" = "$PREV" ] || { rm -f "$f"; echo "Removed old $n"; }
+	case "$n" in *"$CRC"*) continue ;; esac
+	if [ -n "$PREV" ]; then
+		case "$n" in *"$PREV"*) continue ;; esac
+	fi
+	rm -f "$f"
+	echo "Removed old $n"
 done
 
-echo "Format: $FORMAT ($HOW to gzip, $((GZSIZE / 1024 / 1024)) MiB)"
+echo "Format: $FORMAT, $HOW (zstd, $((ZSIZE / 1024 / 1024)) MiB)"
 echo "Built:  $STAMP"
-echo "Raw:    $SIZE bytes, verified in $PARTS part(s)"
+echo "Raw:    $SIZE bytes"
 echo "CRC32:  $CRC"
-[ -n "$PREV" ] && [ "$PREV" != "$FILE" ] && echo "Kept:   $PREV (named by the previous netflash.scr)"
-cd "$TFTP" && ls -l "$FILE" netflash.scr recovery/* | sed 's/^/  /'
+echo "MD5:    $MD5 (checked by the board after writing)"
+[ -n "$PREV" ] && [ "$PREV" != "$CRC" ] && echo "Kept:   files for $PREV (named by the previous netflash.scr)"
+cd "$TFTP" && ls -l "$FILE" "$SCRIPT" netflash.scr recovery/*.* recovery/flasher/* | sed 's/^/  /'
 dumpimage -l "$TFTP/netflash.scr" | sed 's/^/  /'

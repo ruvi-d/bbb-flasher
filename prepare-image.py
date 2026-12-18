@@ -1,45 +1,42 @@
 #!/usr/bin/env python3
-"""Turn a disk image into what netflash writes, and work out how to verify it.
+"""Turn a disk image into the zstd stream that the flasher writes, and
+work out how to name and verify it.
 
-Usage: prepare-image.py <image> <out.gz> <verify.cmd>
+Usage: prepare-image.py <image> <out.zst>
 
 <image> may be raw, or compressed with gzip, xz, bzip2 or zstd, or a zip
 holding exactly one file; the format is told by its magic bytes, not its
-name. U-Boot's gzwrite takes a single gzip member, so a single-member gzip
-is copied as is and anything else is recompressed into one.
+name. The board decompresses with zstd while writing, so a zstd image (such
+as Yocto's .wic.zst) is copied as is and anything else is recompressed.
 
-Writes <out.gz>, and <verify.cmd>: the U-Boot lines that read the eMMC back
-in parts of CHUNK bytes and check each part's CRC32 (netflash.cmd.in has
-them at @VERIFY@). Prints one line:
+Prints one line:
 
-    <raw-bytes> <crc32> <gz-bytes> <parts> <format> <copied|recompressed>
+    <raw-bytes> <crc32> <md5> <zst-bytes> <format> <copied|recompressed>
 
-Errors go to stderr with exit status 1. Run by stage.sh inside the
-bbb-flasher-server image.
+The CRC32 names the staged files; the MD5 is what the board checks after
+reading the eMMC back. Errors go to stderr with exit status 1. Run by
+stage.sh inside the bbb-flasher-server image (which has the zstd CLI; this
+Python has no zstd module).
 """
 import bz2
 import gzip
+import hashlib
 import lzma
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
 import zlib
 
-# Read-back size for the verify. A multiple of 512 that fits in RAM at
-# ${loadaddr} (0x82000000) below the relocated U-Boot.
-CHUNK = 256 << 20
-# The compressed image is fetched whole to ${loadaddr} before gzwrite.
-GZ_MAX = 400 << 20
 BUF = 1 << 20
+# Recompression level: much smaller than gzip -6 at a similar host speed
+# with all threads. The board's decompression speed hardly depends on it.
+ZSTD_LEVEL = "-10"
 
 
 class Fail(Exception):
     pass
-
-
-def mib(n):
-    return "%.1f MiB" % (n / (1 << 20))
 
 
 def sniff(path):
@@ -58,7 +55,7 @@ def sniff(path):
     # Formats that are not a plain disk image: say what to do instead of
     # writing them to the eMMC as they are.
     if head[:4] == b"\x04\x22\x4d\x18":
-        raise Fail("lz4 is not supported: decompress it (lz4 -d) or recompress with gzip or xz")
+        raise Fail("lz4 is not supported: decompress it (lz4 -d) or recompress with zstd, gzip or xz")
     if head[:4] == b"QFI\xfb":
         raise Fail("this is a qcow2 image: convert it first (qemu-img convert -O raw)")
     if head[:4] == b"KDMV":
@@ -70,86 +67,58 @@ def sniff(path):
     return "raw"
 
 
-class Verify:
-    """CRC32 of the whole raw image and of each CHUNK-sized part of it."""
+class Digest:
+    """Size, CRC32 and MD5 of the raw image, and its first sector."""
 
     def __init__(self):
         self.size = 0
         self.crc = 0
+        self.md5 = hashlib.md5()
         self.head = b""
-        self.parts = []
-        self._crc = 0
-        self._len = 0
 
     def feed(self, data):
         if len(self.head) < 512:
             self.head += data[: 512 - len(self.head)]
         self.size += len(data)
         self.crc = zlib.crc32(data, self.crc)
-        mv = memoryview(data)
-        while mv:
-            n = min(len(mv), CHUNK - self._len)
-            self._crc = zlib.crc32(mv[:n], self._crc)
-            self._len += n
-            mv = mv[n:]
-            if self._len == CHUNK:
-                self.close()
-
-    def close(self):
-        if self._len:
-            self.parts.append((self._len, self._crc))
-        self._crc = self._len = 0
-
-    def lines(self):
-        out, off = [], 0
-        for length, crc in self.parts:
-            out.append(
-                'if test "${nf_ok}" = 1; then '
-                "mmc read ${loadaddr} %x %x && crc32 -v ${loadaddr} %x %08x || setenv nf_ok 0; fi"
-                % (off // 512, (length + 511) // 512, length, crc)
-            )
-            off += length
-        return out
+        self.md5.update(data)
 
 
-def copy_gzip(src, out, v):
-    """Copy a gzip file unchanged, feeding its contents to v.
-
-    Returns False if it is not exactly one member with nothing after it:
-    the caller then recompresses it."""
-    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    single = True
-    with open(src, "rb") as f, open(out, "wb") as o:
-        while buf := f.read(BUF):
-            o.write(buf)
-            if d.eof:
-                single = False
-                continue
-            data = buf
-            while True:
-                chunk = d.decompress(data, BUF)
-                v.feed(chunk)
-                data = d.unconsumed_tail
-                if d.eof or (not data and len(chunk) < BUF):
-                    break
-            if d.eof and d.unused_data:
-                single = False
-    if not d.eof:
-        raise Fail("gzip stream is truncated or corrupt")
-    return single
+def zstd(args, **kw):
+    try:
+        return subprocess.Popen(["zstd", "-q"] + args, **kw)
+    except FileNotFoundError:
+        raise Fail("zstd is missing from the bbb-flasher-server image: rebuild it (docker compose build server)")
 
 
-def recompress(reader, out, v):
-    with open(out, "wb") as o:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=o, compresslevel=6, mtime=0) as g:
-            while buf := reader.read(BUF):
-                v.feed(buf)
-                g.write(buf)
-                if o.tell() > GZ_MAX:
-                    raise Fail(
-                        "compressed image passed %s after %s of raw data; netflash fetches it "
-                        "whole into RAM and takes at most %s" % (mib(GZ_MAX), mib(v.size), mib(GZ_MAX))
-                    )
+def digest_zstd(src, d):
+    """Decompress a zstd file only to digest it. This also proves that the
+    board's zstd can read it: same CLI, same default memory limit."""
+    p = zstd(["-dcf", "--", src], stdout=subprocess.PIPE)
+    try:
+        while buf := p.stdout.read(BUF):
+            d.feed(buf)
+    finally:
+        p.stdout.close()
+        rc = p.wait()
+    if rc != 0:
+        raise Fail("zstd -d failed (exit %d): truncated or corrupt image?" % rc)
+
+
+def recompress(reader, out, d):
+    p = zstd(["-f", "-T0", ZSTD_LEVEL, "-o", out, "-"], stdin=subprocess.PIPE)
+    try:
+        while buf := reader.read(BUF):
+            d.feed(buf)
+            p.stdin.write(buf)
+    finally:
+        try:
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        rc = p.wait()
+    if rc != 0:
+        raise Fail("zstd compression failed (exit %d)" % rc)
 
 
 def open_zip_member(src):
@@ -162,61 +131,37 @@ def open_zip_member(src):
     return z.open(files[0])
 
 
-def recompress_zstd(src, out, v):
-    try:
-        p = subprocess.Popen(["zstd", "-dcq", "--", src], stdout=subprocess.PIPE)
-    except FileNotFoundError:
-        raise Fail("zstd is missing from the bbb-flasher-server image: rebuild it (docker compose build server)")
-    try:
-        recompress(p.stdout, out, v)
-    finally:
-        p.stdout.close()
-        rc = p.wait()
-    if rc != 0:
-        raise Fail("zstd -d failed (exit %d)" % rc)
-
-
 def main():
-    if len(sys.argv) != 4:
-        print(__doc__.strip().splitlines()[2], file=sys.stderr)
+    if len(sys.argv) != 3:
+        print(__doc__.strip().splitlines()[3], file=sys.stderr)
         return 2
-    src, out, verify = sys.argv[1:]
+    src, out = sys.argv[1:]
     fmt = sniff(src)
-    v = Verify()
-    how = "recompressed"
-    if fmt == "gzip":
-        if os.path.getsize(src) > GZ_MAX:
-            raise Fail(
-                "compressed image is %s; netflash fetches it whole into RAM and takes at most %s"
-                % (mib(os.path.getsize(src)), mib(GZ_MAX))
-            )
-        if copy_gzip(src, out, v):
-            how = "copied"
-        else:
-            print("Several gzip members (or trailing data): recompressing as one", file=sys.stderr)
-            v = Verify()
-            with gzip.open(src, "rb") as r:
-                recompress(r, out, v)
-    elif fmt == "zstd":
-        recompress_zstd(src, out, v)
+    d = Digest()
+    if fmt == "zstd":
+        digest_zstd(src, d)
+        shutil.copyfile(src, out)
+        how = "copied"
     else:
-        opener = {"xz": lzma.open, "bzip2": bz2.open, "zip": open_zip_member, "raw": lambda p: open(p, "rb")}
+        # gzip.open reads every member, so multi-member gzip (pigz) is fine.
+        opener = {
+            "gzip": gzip.open,
+            "xz": lzma.open,
+            "bzip2": bz2.open,
+            "zip": open_zip_member,
+            "raw": lambda p: open(p, "rb"),
+        }
         with opener[fmt](src) as r:
-            recompress(r, out, v)
-    v.close()
+            recompress(r, out, d)
+        how = "recompressed"
 
-    if v.size == 0:
+    if d.size == 0:
         raise Fail("image is empty")
-    gz = os.path.getsize(out)
-    if gz > GZ_MAX:
-        raise Fail("compressed image is %s; netflash takes at most %s" % (mib(gz), mib(GZ_MAX)))
-    if v.head[510:512] != b"\x55\xaa":
+    if d.head[510:512] != b"\x55\xaa":
         print("WARNING: no MBR boot signature in the first sector; is this a whole-disk image?",
               file=sys.stderr)
 
-    with open(verify, "w") as f:
-        f.write("\n".join(v.lines()) + "\n")
-    print(v.size, "%08x" % v.crc, gz, len(v.parts), fmt, how)
+    print(d.size, "%08x" % d.crc, d.md5.hexdigest(), os.path.getsize(out), fmt, how)
     return 0
 
 

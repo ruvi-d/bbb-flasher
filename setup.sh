@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Host-side setup for the BBB flashing LAN, and start/stop of the DHCP+TFTP
-# container. This is the only part that needs root.
+# and HTTP containers. This is the only part that needs root.
 #
 # Usage:
-#   sudo ./setup.sh start <iface>   # static IP, firewall opening, start dnsmasq container
+#   sudo ./setup.sh start <iface>   # static IP, firewall opening, start dnsmasq + HTTP containers
 #   sudo ./setup.sh stop [iface]    # undo all of it, stop the containers
 #   sudo ./setup.sh restart         # stop, then start again on the same iface
-#   ./setup.sh status               # show interface, container, leases, TFTP root
+#   ./setup.sh status               # show interface, containers, leases, TFTP root, reports
 #
 # <iface> is the NIC of the dedicated flashing LAN (see "ip -br link"); it is
 # required, there is no default. stop/restart/status use the interface the
@@ -24,7 +24,7 @@ BBB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
 # docker compose interpolates the whole file, the usb-station service included.
-export BBB_TFTP_ROOT SNAGBOOT_VERSION
+export BBB_TFTP_ROOT SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
 
 STATE_FILE="/run/bbb-flasher.state"
 STATE_DIR="$BBB_DIR/state"
@@ -32,6 +32,8 @@ LOG_DIR="$BBB_DIR/logs"
 # The user who ran sudo: owner of everything this script and the containers
 # leave in the repo, so it can be read and deleted without root.
 OWNER="${SUDO_UID:-0}:${SUDO_GID:-0}"
+# The http container owns its report log to the same user.
+export BBB_UID="${SUDO_UID:-0}" BBB_GID="${SUDO_GID:-0}"
 
 usage() {
   # The comment block at the top of this file, up to the first code line.
@@ -68,13 +70,15 @@ firewalld_running() {
 }
 
 # INPUT rules for the flashing NIC. Host firewalls (ufw etc.) usually drop
-# unsolicited input, which would swallow DHCP (67) and TFTP (69) requests.
-# TFTP data and SSH replies come back as ESTABLISHED via conntrack.
+# unsolicited input, which would swallow DHCP (67), TFTP (69) and the
+# flasher's HTTP (BBB_HTTP_PORT) requests. TFTP data and SSH replies come
+# back as ESTABLISHED via conntrack.
 fw_rules() {
   local op=$1 iface=$2
   local rules=(
     "-i $iface -p udp --dport 67 -j ACCEPT"
     "-i $iface -p udp --dport 69 -j ACCEPT"
+    "-i $iface -p tcp --dport $BBB_HTTP_PORT -j ACCEPT"
     "-i $iface -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
   )
   local r
@@ -125,6 +129,10 @@ start() {
   require_cmds ip iptables sed docker
   docker compose version >/dev/null 2>&1 || { echo "'docker compose' (v2) not found." >&2; exit 1; }
   prefix_to_netmask "$BBB_PREFIX" >/dev/null   # validate before touching the NIC
+  if ! [[ $BBB_HTTP_PORT =~ ^[0-9]+$ ]] || (( BBB_HTTP_PORT < 1 || BBB_HTTP_PORT > 65535 )); then
+    echo "BBB_HTTP_PORT must be 1..65535, got '$BBB_HTTP_PORT'" >&2
+    exit 1
+  fi
 
   if [[ -f "$STATE_FILE" ]]; then
     echo "Already running ($STATE_FILE exists). Run '$0 stop' first, or '$0 restart'." >&2
@@ -142,7 +150,7 @@ start() {
     exit 1
   fi
 
-  echo "Flashing LAN on '$iface': ${BBB_HOST_IP}/${BBB_PREFIX}, DHCP ${BBB_DHCP_START}-${BBB_DHCP_END}"
+  echo "Flashing LAN on '$iface': ${BBB_HOST_IP}/${BBB_PREFIX}, DHCP ${BBB_DHCP_START}-${BBB_DHCP_END}, HTTP port ${BBB_HTTP_PORT}"
   echo "link_iface=${iface}" > "$STATE_FILE"
 
   # Keep NetworkManager from running a DHCP client on it or dropping our IP.
@@ -170,13 +178,16 @@ start() {
   render_conf "$iface"
   give_back "$STATE_DIR" "$LOG_DIR"
 
-  echo "Starting DHCP/TFTP container..."
-  compose up -d --build server
+  echo "Starting DHCP/TFTP and HTTP containers..."
+  # Build first: the http service runs the image the server service builds.
+  compose build server
+  compose up -d server http
 
   if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
     echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <image> before flashing."
   fi
-  echo "Done. Follow the server log with: docker logs -f bbb-flash-server"
+  echo "Done. Follow the logs with: docker logs -f bbb-flash-server (DHCP/TFTP)"
+  echo "      and docker logs -f bbb-flash-http (flasher downloads and results)"
 }
 
 stop() {
@@ -228,8 +239,10 @@ status() {
   docker ps -a --filter name=bbb-flash- --format '{{.Names}}\t{{.Status}}' || true
   echo "== DHCP leases (expiry mac ip host)"
   cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null | awk '{print $1, $2, $3, $4}' || true
-  echo "== TFTP root $BBB_TFTP_ROOT"
-  ls -la "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" 2>/dev/null || echo "(missing)"
+  echo "== TFTP/HTTP root $BBB_TFTP_ROOT (HTTP on ${BBB_HOST_IP}:${BBB_HTTP_PORT})"
+  ls -la "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/recovery/flasher" 2>/dev/null || echo "(missing)"
+  echo "== last flash reports ($LOG_DIR/flash-reports.log)"
+  tail -n 10 "$LOG_DIR/flash-reports.log" 2>/dev/null || echo "(none yet)"
 }
 
 restart() {

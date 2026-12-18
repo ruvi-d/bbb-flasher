@@ -1,7 +1,7 @@
-# Containers for the BBB flasher. Paths and versions come from
+# Containers for the BBB flasher. Paths, addresses and versions come from
 # bbb-flasher.conf, exported by setup.sh / stage.sh / usb-station.sh; don't
-# run "docker compose" here by hand unless you export BBB_TFTP_ROOT and
-# SNAGBOOT_VERSION yourself.
+# run "docker compose" here by hand unless you export BBB_TFTP_ROOT,
+# SNAGBOOT_VERSION, BBB_HOST_IP and BBB_HTTP_PORT yourself.
 name: bbb-flasher
 
 services:
@@ -22,6 +22,26 @@ services:
     # No restart policy on purpose: the static IP, firewall rules and
     # NetworkManager setting from setup.sh don't survive a host reboot, so
     # neither should dnsmasq. After a reboot, run "sudo ./setup.sh start <iface>".
+
+  # HTTP on the flashing NIC's address: the flasher kernel fetches its flash
+  # script and streams the image from here, and POSTs results to /report.
+  # Started/stopped by "sudo ./setup.sh" with the server, from the image the
+  # server service builds. Same no-restart policy.
+  http:
+    image: bbb-flasher-server
+    pull_policy: never
+    container_name: bbb-flash-http
+    network_mode: host
+    entrypoint: ["python3", "-I", "/usr/local/bin/bbb-httpd.py", "/srv/bbb-flash", "/logs/flash-reports.log"]
+    environment:
+      BBB_HOST_IP: ${BBB_HOST_IP:?run via setup.sh}
+      BBB_HTTP_PORT: ${BBB_HTTP_PORT:?run via setup.sh}
+      # Owner for the report log (it runs as root).
+      BBB_UID: ${BBB_UID:-0}
+      BBB_GID: ${BBB_GID:-0}
+    volumes:
+      - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
+      - ./logs:/logs
 
   # snagrecover USB first stage. Started by ./usb-station.sh (profile "usb").
   # Privileged with host networking: it creates its own network namespace

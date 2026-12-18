@@ -1,44 +1,44 @@
-# netflash: U-Boot script that writes the staged image to the BBB eMMC.
-# stage.sh fills in the @...@ values and wraps it with mkimage into
-# netflash.scr. Run by the recovery U-Boot that snagrecover loads into RAM
-# (its bootcmd: dhcp; tftp netflash.scr; source). Shell is hush (old parser).
+# netflash: U-Boot script that boots the flasher (kernel + initramfs) to
+# write the staged image to the BBB eMMC. stage.sh fills in the @...@ values
+# and wraps it with mkimage into netflash.scr. Run by the recovery U-Boot
+# that snagrecover loads into RAM (its bootcmd: dhcp; tftp netflash.scr;
+# source). Shell is hush (old parser).
 #
-# On ANY failure (fetch, write or verify) it halts with USR0 blinking and
-# never returns: a board must never go on to boot a half-written eMMC.
-# Power-cycle into recovery to retry.
+# The flasher's /init fetches flash-@CRC@.sh from the host over HTTP (the
+# URL is on the kernel command line) and runs it: it streams the image onto
+# the eMMC, reads it back and checks its MD5, then resets into the new image
+# or asks for a power-cycle. The script and the image are named by the
+# image's CRC32, so a board that fetched this script gets the matching
+# flash script and image even if stage.sh runs again meanwhile.
 #
-# The write is verified by reading the eMMC back in parts (at most 256 MiB
-# each, so the read-back fits in RAM) and checking each part's CRC32.
-# stage.sh puts one line per part in place of the VERIFY placeholder below;
-# each runs only while nf_ok is still 1 and clears it on a failed read or
-# CRC mismatch.
+# If the flasher can't be fetched or booted, this halts with USR0 blinking
+# and never returns. Power-cycle into recovery to retry.
 #
 # Hardware facts checked on a BBB with the 2026.01 recovery U-Boot:
 #  - USR LEDs USR0..USR3 = GPIO1_21..24 = U-Boot GPIOs 53..56
 #    (bank gpio@4804c000; the numeric names work with "gpio set").
 #  - SYSBOOT[4:0] is latched in CONTROL_STATUS (0x44E10040). Read 0x0040033c
-#    with S2 released, so [4:0] = 0x1c = eMMC first; a warm "reset" keeps it
+#    with S2 released, so [4:0] = 0x1c = eMMC first; a warm reset keeps it
 #    and boots the eMMC. S2 held at power-on should give 0x18 (SPI0, MMC0,
 #    USB0, UART0; not yet observed): then the board must be power-cycled.
-#  - The default Ethernet device is the CPSW (ethernet@4a100000), not usb_ether.
-#    The recovery U-Boot's bootcmd also pins it (ethact, ethrotate=no), so a
-#    DHCP or TFTP timeout never rotates to usb_ether.
+#    It is read here and passed on as bbbflash.sysboot, since Linux has no
+#    easy way to read it.
+#  - The default Ethernet device is the CPSW (ethernet@4a100000), not usb_ether;
+#    Linux calls it eth0. The recovery U-Boot's bootcmd also pins it (ethact,
+#    ethrotate=no), so a DHCP or TFTP timeout never rotates to usb_ether.
+#  - Default env: kernel_addr_r 0x82000000 (= loadaddr: source runs from a
+#    copy of this script, so loading over it is safe), fdt_addr_r 0x88000000,
+#    ramdisk_addr_r 0x88080000. The initramfs is loaded last, so ${filesize}
+#    is its size for bootz.
 
 echo "== netflash @IMAGE@ @STAMP@ =="
 gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
-setenv nf_ok 0
-if mmc dev 1 && echo "netflash: fetching @FILE@ (@GZ_H@, @SIZE_H@ raw)" && tftp ${loadaddr} @FILE@ && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize}; then
-    setenv nf_ok 1
-    echo "netflash: verifying @SIZE_H@ in @PARTS@ part(s)"
+setexpr sb *0x44E10040 % 0x20
+echo "netflash: fetching the flasher for @FILE@ (@ZST_H@, @SIZE_H@ raw)"
+if tftp ${kernel_addr_r} recovery/flasher/zImage && tftp ${fdt_addr_r} recovery/flasher/am335x-boneblack.dtb && tftp ${ramdisk_addr_r} recovery/flasher/initramfs.cpio.zst; then
+    setenv bootargs "console=ttyS0,115200n8 ip=${ipaddr}:${serverip}::${netmask}::eth0:off bbbflash.url=http://${serverip}:@HTTP_PORT@/flash-@CRC@.sh bbbflash.sysboot=${sb}"
+    echo "netflash: booting the flasher"
+    bootz ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r}
 fi
-@VERIFY@
-if test "${nf_ok}" = 1; then
-    gpio set 54; gpio set 55; gpio set 56
-    echo "NETFLASH-OK @IMAGE@ crc32 @CRC@"
-    setexpr sb *0x44E10040 % 0x20
-    if test "${sb}" = "1c"; then echo "netflash: resetting into the new image"; reset; fi
-    echo "NETFLASH: power-cycle the board with S2 released to boot the eMMC (SYSBOOT ${sb})"
-else
-    echo "NETFLASH-FAIL @IMAGE@"
-    while true; do gpio toggle 53; sleep 1; done
-fi
+echo "NETFLASH-FAIL @IMAGE@ (could not fetch or boot the flasher)"
+while true; do gpio toggle 53; sleep 1; done
