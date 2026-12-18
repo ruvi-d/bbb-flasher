@@ -15,19 +15,27 @@
 #
 # Nothing here routes or NATs: the flashing LAN stays isolated from the
 # host's other networks (no default route or DNS is handed out either).
+# Nothing here survives a reboot either (the server container has no restart
+# policy): after a host reboot, run start again.
 
 set -euo pipefail
 
 BBB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
-export BBB_TFTP_ROOT
+# docker compose interpolates the whole file, the usb-station service included.
+export BBB_TFTP_ROOT SNAGBOOT_VERSION
 
 STATE_FILE="/run/bbb-flasher.state"
 STATE_DIR="$BBB_DIR/state"
+LOG_DIR="$BBB_DIR/logs"
+# The user who ran sudo: owner of everything this script and the containers
+# leave in the repo, so it can be read and deleted without root.
+OWNER="${SUDO_UID:-0}:${SUDO_GID:-0}"
 
 usage() {
-  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  # The comment block at the top of this file, up to the first code line.
+  awk 'NR == 1 { next } !/^#/ { exit } { print }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 require_cmds() {
@@ -80,13 +88,32 @@ fw_rules() {
   done
 }
 
+# Dotted netmask for dnsmasq from BBB_PREFIX, so the two can't disagree.
+prefix_to_netmask() {
+  local p=$1 m
+  if ! [[ $p =~ ^[0-9]+$ ]] || (( p < 1 || p > 30 )); then
+    echo "BBB_PREFIX must be 1..30, got '$p'" >&2
+    exit 1
+  fi
+  m=$(( (0xffffffff << (32 - p)) & 0xffffffff ))
+  echo "$(( m >> 24 & 255 )).$(( m >> 16 & 255 )).$(( m >> 8 & 255 )).$(( m & 255 ))"
+}
+
 render_conf() {
-  local iface=$1
+  local iface=$1 netmask
+  netmask="$(prefix_to_netmask "$BBB_PREFIX")"
   sed -e "s/@IFACE@/${iface}/g" \
       -e "s/@DHCP_START@/${BBB_DHCP_START}/g" \
       -e "s/@DHCP_END@/${BBB_DHCP_END}/g" \
-      -e "s/@NETMASK@/${BBB_NETMASK}/g" \
+      -e "s/@NETMASK@/${netmask}/g" \
       "$BBB_DIR/server/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
+}
+
+# Hand runtime files back to the invoking user. dnsmasq runs as root in its
+# container and rewrites the lease file, so this runs on start and on stop.
+give_back() {
+  [[ -n "${SUDO_UID:-}" ]] || return 0
+  chown -R "$OWNER" "$@" 2>/dev/null || true
 }
 
 start() {
@@ -97,6 +124,7 @@ start() {
   require_root start
   require_cmds ip iptables sed docker
   docker compose version >/dev/null 2>&1 || { echo "'docker compose' (v2) not found." >&2; exit 1; }
+  prefix_to_netmask "$BBB_PREFIX" >/dev/null   # validate before touching the NIC
 
   if [[ -f "$STATE_FILE" ]]; then
     echo "Already running ($STATE_FILE exists). Run '$0 stop' first, or '$0 restart'." >&2
@@ -137,10 +165,10 @@ start() {
 
   # Directories the containers bind-mount, owned by the invoking user so
   # stage.sh (no sudo) can write the TFTP root.
-  local owner="${SUDO_UID:-0}:${SUDO_GID:-0}"
-  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$BBB_DIR/logs"
-  chown "$owner" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_DIR/logs" "$STATE_DIR"
+  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$LOG_DIR"
+  chown "$OWNER" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery"
   render_conf "$iface"
+  give_back "$STATE_DIR" "$LOG_DIR"
 
   echo "Starting DHCP/TFTP container..."
   compose up -d --build server
@@ -160,6 +188,7 @@ stop() {
 
   echo "Stopping containers..."
   compose --profile usb down || true
+  give_back "$STATE_DIR" "$LOG_DIR"
 
   if [[ -z "$iface" ]]; then
     echo "No interface recorded in $STATE_FILE and none given: containers stopped," >&2

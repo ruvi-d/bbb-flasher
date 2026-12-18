@@ -9,8 +9,12 @@
 #     moves each new interface into $NETNS and gives it 192.168.0.100;
 #   - runs "snagrecover -s am3358" in a loop. Each run waits ~30 s for a
 #     board and fails when idle; that is expected and reported only as idle.
-# The namespace lives in this container's mount namespace, so it (and any
-# gadget interface still in it) goes away when the container stops.
+# The namespace lives in this container's mount namespace, so it goes away
+# when the container stops. A gadget interface still in it then moves back
+# to the host's namespace (the kernel deletes only virtual interfaces).
+#
+# Logs in /logs are rotated at LOG_MAX bytes (one old copy, *.1) and chowned
+# to BBB_UID:BBB_GID, the host user who started the station.
 set -eu
 
 YAML="${1:-/recovery/recovery.yaml}"
@@ -20,9 +24,27 @@ CLIENT_IP=192.168.0.101
 ROMUSB="451/6141/"
 SPLUSB="451/d022/"
 LOG=/logs/usb-station.log
+SNAGLOG=/logs/snagrecover.log
+LOG_MAX=$((5 * 1024 * 1024))
 
 mkdir -p /logs
 log() { echo "$(date '+%F %T') [usb-station] $*" | tee -a "$LOG"; }
+
+# Make sure each log exists and belongs to the host user; rotate it first
+# if it is over LOG_MAX. Only called while snagrecover isn't running.
+own() { chown "${BBB_UID:-0}:${BBB_GID:-0}" "$@" 2>/dev/null || true; }
+rotate_logs() {
+	local f
+	for f in "$LOG" "$SNAGLOG"; do
+		if [ -f "$f" ] && [ "$(stat -c %s "$f")" -gt "$LOG_MAX" ]; then
+			mv -f "$f" "$f.1"
+			own "$f.1"
+		fi
+		touch "$f"
+		own "$f"
+	done
+}
+rotate_logs
 
 if [ ! -f "$YAML" ]; then
 	log "ERROR: $YAML not found. Run ./stage.sh first."
@@ -50,21 +72,36 @@ nsx iptables -t nat -A PREROUTING -p udp --dport 69 -j DNAT --to-destination :90
 nsx iptables -t nat -A POSTROUTING -p udp --sport 9067 -j MASQUERADE --to-ports 67
 nsx iptables -t nat -A POSTROUTING -p udp --sport 9069 -j MASQUERADE --to-ports 69
 
-# Move a gadget interface from the host namespace into ours.
+# Move a gadget interface from the host namespace into ours. Nothing here
+# may abort the poller: a gadget can vanish at any moment (the ROM gadget
+# goes away when SPL takes over, or the cable is pulled).
 grab() {
-	local ifname=$1 what=$2
+	local ifname=$1 what=$2 n
 	ip link set "$ifname" down 2>/dev/null || true
-	if ip link set "$ifname" netns "$NETNS" 2>/dev/null; then
-		nsx ip link set "$ifname" up
-		nsx ip addr add "$SERVER_IP" dev "$ifname"
-		nsx ip route add 255.255.255.255 dev "$ifname"
-		nsx ip route add "$CLIENT_IP" dev "$ifname"
+	# If the move fails the interface is gone or busy; if it is still in
+	# the host namespace, the next poll tries again.
+	ip link set "$ifname" netns "$NETNS" 2>/dev/null || return 0
+	if nsx ip link set "$ifname" up &&
+	   nsx ip addr add "$SERVER_IP" dev "$ifname" &&
+	   nsx ip route replace 255.255.255.255 dev "$ifname" &&
+	   nsx ip route replace "$CLIENT_IP" dev "$ifname"; then
 		log "board $what gadget appeared as $ifname, moved into $NETNS"
+	else
+		log "WARNING: $what gadget $ifname moved into $NETNS, but setting it up failed (unplugged?)"
+	fi
+	# snagrecover has one fixed IP pair, so a second gadget breaks both boards.
+	n=$(nsx ip -o link show 2>/dev/null | grep -vc ': lo:' || true)
+	if [ "${n:-0}" -gt 1 ]; then
+		log "WARNING: $n boards in USB boot mode at once; only one is supported."
+		log "         Unplug all but one; replug the others after it logs RECOVERED."
 	fi
 }
 
 poll() {
 	local uevent ifname product
+	# Runs in the background: keep "set -e" from killing it on the first
+	# failed command, since the main loop would carry on without it.
+	set +e
 	while true; do
 		for uevent in /sys/class/net/*/device/uevent; do
 			[ -e "$uevent" ] || continue
@@ -78,17 +115,25 @@ poll() {
 		sleep 0.1
 	done
 }
-poll &
-poller_pid=$!
+start_poller() {
+	poll &
+	poller_pid=$!
+}
+start_poller
 
 log "ready: firmware $YAML, netns $NETNS"
 log "connect ONE board in USB boot mode at a time (S2 held, or blank eMMC)"
 
 idle=0
 while true; do
+	if ! kill -0 "$poller_pid" 2>/dev/null; then
+		log "ERROR: gadget poller exited; restarting it"
+		start_poller
+	fi
+	rotate_logs
 	out=$(mktemp)
 	nsx snagrecover -s am3358 -f "$YAML" --netns "$NETNS" \
-		--loglevel info --logfile /logs/snagrecover.log >"$out" 2>&1 &
+		--loglevel info --logfile "$SNAGLOG" >"$out" 2>&1 &
 	child_pid=$!
 	rc=0; wait "$child_pid" || rc=$?
 	child_pid=""

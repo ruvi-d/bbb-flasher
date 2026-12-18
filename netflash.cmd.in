@@ -15,10 +15,12 @@
 #    and boots the eMMC. S2 held at power-on should give 0x18 (SPI0, MMC0,
 #    USB0, UART0; not yet observed): then the board must be power-cycled.
 #  - The default Ethernet device is the CPSW (ethernet@4a100000), not usb_ether.
+#    The recovery U-Boot's bootcmd also pins it (ethact, ethrotate=no), so a
+#    DHCP or TFTP timeout never rotates to usb_ether.
 
 echo "== netflash @IMAGE@ @STAMP@ =="
 gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
-if mmc dev 1 && echo "netflash: fetching bbb.wic.gz (@SIZE_H@ raw)" && tftp ${loadaddr} bbb.wic.gz && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize} && mmc read ${loadaddr} 0 @BLOCKS@ && crc32 -v ${loadaddr} @SIZE@ @CRC@; then
+if mmc dev 1 && echo "netflash: fetching @FILE@ (@SIZE_H@ raw)" && tftp ${loadaddr} @FILE@ && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize} && mmc read ${loadaddr} 0 @BLOCKS@ && crc32 -v ${loadaddr} @SIZE@ @CRC@; then
     gpio set 54; gpio set 55; gpio set 56
     echo "NETFLASH-OK @IMAGE@ crc32 @CRC@"
     setexpr sb *0x44E10040 % 0x20

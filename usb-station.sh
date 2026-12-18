@@ -13,12 +13,16 @@
 #
 # ONLY ONE BOARD AT A TIME may be in USB boot mode: snagrecover uses fixed
 # IPs and ports. Plug in the next board after the previous one logged
-# RECOVERED (or its USR0 LED lit up). Ctrl-C stops the station.
+# RECOVERED (or its USR0 LED lit up); the station logs a WARNING if it sees
+# two at once. Ctrl-C stops the station.
+#
+# Logs: logs/usb-station.log (one line per event) and logs/snagrecover.log,
+# each rotated at 5 MiB to *.1.
 #
 # No sudo needed, but the container is privileged (docker group).
 set -eu
 
-usage() { sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1\}//'; }
 
 DETACH=""
 case "${1:-}" in
@@ -32,6 +36,9 @@ BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
 export BBB_TFTP_ROOT SNAGBOOT_VERSION
+# The station runs as root; it chowns its logs to this user.
+BBB_UID="$(id -u)" BBB_GID="$(id -g)"
+export BBB_UID BBB_GID
 
 if [ ! -f "$BBB_TFTP_ROOT/recovery/recovery.yaml" ]; then
 	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <deploy-dir> first" >&2

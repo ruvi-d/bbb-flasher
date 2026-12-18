@@ -1,6 +1,7 @@
-# Containers for the BBB flasher. Paths come from bbb-flasher.conf, exported
-# by setup.sh / usb-station.sh; don't run "docker compose" here by hand
-# unless you export BBB_TFTP_ROOT yourself.
+# Containers for the BBB flasher. Paths and versions come from
+# bbb-flasher.conf, exported by setup.sh / stage.sh / usb-station.sh; don't
+# run "docker compose" here by hand unless you export BBB_TFTP_ROOT and
+# SNAGBOOT_VERSION yourself.
 name: bbb-flasher
 
 services:
@@ -18,7 +19,9 @@ services:
       - ./state/dnsmasq.conf:/etc/dnsmasq.conf:ro
       - ./state:/var/lib/misc
       - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
-    restart: unless-stopped
+    # No restart policy on purpose: the static IP, firewall rules and
+    # NetworkManager setting from setup.sh don't survive a host reboot, so
+    # neither should dnsmasq. After a reboot, run "sudo ./setup.sh start <iface>".
 
   # snagrecover USB first stage. Started by ./usb-station.sh (profile "usb").
   # Privileged with host networking: it creates its own network namespace
@@ -28,12 +31,16 @@ services:
     build:
       context: usb-station
       args:
-        SNAGBOOT_VERSION: ${SNAGBOOT_VERSION:-3.1.0}
+        SNAGBOOT_VERSION: ${SNAGBOOT_VERSION:?set in bbb-flasher.conf}
     image: bbb-flasher-usb-station
     container_name: bbb-flash-usb-station
     network_mode: host
     privileged: true
     init: true
+    environment:
+      # Owner for the files it writes in ./logs (it runs as root).
+      BBB_UID: ${BBB_UID:-0}
+      BBB_GID: ${BBB_GID:-0}
     volumes:
       - ${BBB_TFTP_ROOT:?run via usb-station.sh}/recovery:/recovery:ro
       - ./logs:/logs
