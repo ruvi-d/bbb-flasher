@@ -21,11 +21,11 @@ BBB: recovery U-Boot in RAM
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-The design and the hardware facts confirmed on a real board are in
-`yocto-hockey-poky/docs/bbb-netflash-host-plan.md`. The Yocto side
-(`meta-hockey`) provides `recovery/u-boot-spl.bin`, `recovery/u-boot.img` and
-the `.wic.gz` image. Production boards run a stock U-Boot, so every re-flash
-goes through recovery: S2 at power-on, or the no-button wipe below.
+The Yocto side is `meta-hockey` in
+[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky). It provides
+`recovery/u-boot-spl.bin`, `recovery/u-boot.img` and the `.wic.gz` image.
+Production boards run a stock U-Boot, so every re-flash goes through
+recovery: S2 at power-on, or the no-button wipe below.
 
 The recovery U-Boot must be built **without SPL Ethernet**
 (`# CONFIG_SPL_ETH is not set` in `recovery.cfg`). Otherwise the SPL boots
