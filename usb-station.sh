@@ -42,7 +42,7 @@ BBB_UID="$(id -u)" BBB_GID="$(id -g)"
 export BBB_UID BBB_GID
 
 if [ ! -f "$BBB_TFTP_ROOT/recovery/recovery.yaml" ]; then
-	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <image> first" >&2
+	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <flasher-dir> <image> first" >&2
 	exit 1
 fi
 for c in bbb-flash-server bbb-flash-http; do

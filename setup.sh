@@ -184,7 +184,7 @@ start() {
   compose up -d server http
 
   if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
-    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <image> before flashing."
+    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <flasher-dir> <image> before flashing."
   fi
   echo "Done. Follow the logs with: docker logs -f bbb-flash-server (DHCP/TFTP)"
   echo "      and docker logs -f bbb-flash-http (flasher downloads and results)"

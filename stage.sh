@@ -2,13 +2,14 @@
 # Stage a disk image, the recovery bootloaders and the flasher into the
 # TFTP/HTTP root served on the flashing LAN.
 #
-# Usage: ./stage.sh [-h] <recovery-dir> <image> [tftp-root]
+# Usage: ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
 #
-#   <recovery-dir>  directory holding what the USB station and netflash.scr
-#                   load (Yocto: .../tmp/deploy/images/beaglebone-yocto/recovery):
-#                     u-boot-spl.bin, u-boot.img     recovery U-Boot
-#                     flasher/zImage, flasher/am335x-boneblack.dtb,
-#                     flasher/initramfs.cpio.zst     flasher kernel + initramfs
+#   <recovery-dir>  the recovery U-Boot the USB station loads
+#                   (Yocto: .../beaglebone-yocto/bbb-recovery/recovery):
+#                     u-boot-spl.bin, u-boot.img
+#   <flasher-dir>   the flasher kernel + initramfs netflash.scr boots
+#                   (Yocto: .../beaglebone-yocto/bbb-recovery/flasher):
+#                     zImage, am335x-boneblack.dtb, initramfs.cpio.zst
 #   <image>         whole-disk image to write to the eMMC from sector 0:
 #                   raw (.img, .wic, ...), or compressed with zstd, gzip, xz
 #                   or bzip2, or a zip holding just that file. The format is
@@ -42,33 +43,37 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1
 die() { echo "$*" >&2; exit 1; }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
-[ $# -ge 2 ] && [ $# -le 3 ] || { usage >&2; exit 1; }
+[ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
 
 BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
 
 REC="$1"
-IMG="$2"
-TFTP="${3:-$BBB_TFTP_ROOT}"
+FLASHER="$2"
+IMG="$3"
+TFTP="${4:-$BBB_TFTP_ROOT}"
 FLASHER_FILES="zImage am335x-boneblack.dtb initramfs.cpio.zst"
 
 # --- host side: re-run this script inside the toolbox container ----------
 if [ -z "${BBB_STAGE_INNER:-}" ]; then
 	[ -e "$REC" ] || die "recovery dir '$REC' not found"
-	[ -d "$REC" ] || die "'$REC' is not a directory: give the recovery dir first, the image second"
+	[ -d "$REC" ] || die "'$REC' is not a directory: give the recovery dir first, then the flasher dir, then the image"
 	for f in u-boot-spl.bin u-boot.img; do
 		[ -f "$REC/$f" ] || die "$REC/$f not found: the recovery dir must hold u-boot-spl.bin and u-boot.img"
 	done
+	[ -e "$FLASHER" ] || die "flasher dir '$FLASHER' not found"
+	[ -d "$FLASHER" ] || die "'$FLASHER' is not a directory: give the recovery dir first, then the flasher dir, then the image"
 	for f in $FLASHER_FILES; do
-		[ -f "$REC/flasher/$f" ] || die "$REC/flasher/$f not found: the recovery dir must hold the flasher
-(flasher/zImage, flasher/am335x-boneblack.dtb, flasher/initramfs.cpio.zst).
-In Yocto, meta-hockey's bbb-flasher-boot recipe deploys it (bitbake core-image-minimal builds it)."
+		[ -f "$FLASHER/$f" ] || die "$FLASHER/$f not found: the flasher dir must hold
+zImage, am335x-boneblack.dtb and initramfs.cpio.zst.
+In Yocto, meta-hockey's bbb-flasher-boot recipe deploys them (bitbake core-image-minimal builds it)."
 	done
 	[ -e "$IMG" ] || die "image '$IMG' not found"
 	[ -f "$IMG" ] || die "image '$IMG' is not a regular file"
 	case "$BBB_HTTP_PORT" in ''|*[!0-9]*) die "BBB_HTTP_PORT must be a number, got '$BBB_HTTP_PORT'" ;; esac
 	REC="$(cd "$REC" && pwd)"
+	FLASHER="$(cd "$FLASHER" && pwd)"
 	IMG="$(readlink -f "$IMG")"
 	# Only for display, in the U-Boot and flash scripts: keep it to
 	# characters that need no quoting in sed, hush or sh.
@@ -85,8 +90,9 @@ In Yocto, meta-hockey's bbb-flasher-boot recipe deploys it (bitbake core-image-m
 	fi
 	docker run --rm --user "$(id -u):$(id -g)" \
 		-e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" -e BBB_HTTP_PORT="$BBB_HTTP_PORT" \
-		-v "$BBB_DIR:/work:ro" -v "$REC:/recovery:ro" -v "$IMG:/image:ro" -v "$TFTP:/tftp" \
-		--entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /image /tftp
+		-v "$BBB_DIR:/work:ro" -v "$REC:/recovery:ro" -v "$FLASHER:/flasher:ro" \
+		-v "$IMG:/image:ro" -v "$TFTP:/tftp" \
+		--entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /flasher /image /tftp
 	echo "Staged in $TFTP"
 	exit 0
 fi
@@ -97,7 +103,7 @@ for f in u-boot-spl.bin u-boot.img; do
 	[ -s "$REC/$f" ] || die "$REC/$f is missing or empty"
 done
 for f in $FLASHER_FILES; do
-	[ -s "$REC/flasher/$f" ] || die "$REC/flasher/$f is missing or empty"
+	[ -s "$FLASHER/$f" ] || die "$FLASHER/$f is missing or empty"
 done
 # u-boot.img is a legacy uImage or a FIT; anything else is probably the
 # wrong file (MLO, u-boot.bin, ...).
@@ -106,10 +112,10 @@ case "$(od -An -tx1 -N4 "$REC/u-boot.img" | tr -d ' \n')" in
 	*) echo "WARNING: $REC/u-boot.img is neither a uImage nor a FIT image" >&2 ;;
 esac
 # An ARM zImage has 0x016f2818 at offset 0x24; the initramfs must be zstd.
-[ "$(od -An -tx4 -j36 -N4 "$REC/flasher/zImage" | tr -d ' \n')" = 016f2818 ] ||
-	echo "WARNING: $REC/flasher/zImage is not an ARM zImage" >&2
-[ "$(od -An -tx1 -N4 "$REC/flasher/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
-	echo "WARNING: $REC/flasher/initramfs.cpio.zst is not zstd-compressed" >&2
+[ "$(od -An -tx4 -j36 -N4 "$FLASHER/zImage" | tr -d ' \n')" = 016f2818 ] ||
+	echo "WARNING: $FLASHER/zImage is not an ARM zImage" >&2
+[ "$(od -An -tx1 -N4 "$FLASHER/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
+	echo "WARNING: $FLASHER/initramfs.cpio.zst is not zstd-compressed" >&2
 
 mkdir -p "$TFTP/recovery/flasher"
 tmp="$TFTP/.stage.$$"
@@ -164,7 +170,7 @@ fi
 # dnsmasq, the HTTP server and the USB station never serve a half-copied file.
 mkdir "$tmp/recovery" "$tmp/flasher"
 cp "$REC/u-boot-spl.bin" "$REC/u-boot.img" "$BBB_DIR/recovery.yaml" "$tmp/recovery/"
-for f in $FLASHER_FILES; do cp "$REC/flasher/$f" "$tmp/flasher/"; done
+for f in $FLASHER_FILES; do cp "$FLASHER/$f" "$tmp/flasher/"; done
 chmod 0644 "$tmp/image.zst" "$tmp/$SCRIPT" "$tmp/netflash.scr" "$tmp/netflash.cmd" \
 	"$tmp"/recovery/* "$tmp"/flasher/*
 for f in u-boot-spl.bin u-boot.img recovery.yaml; do

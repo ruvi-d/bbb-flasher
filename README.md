@@ -33,17 +33,18 @@ BBB: flasher Linux in RAM (busybox initramfs)
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-You supply two things to `stage.sh`: the image, and a **recovery
-directory** that holds the recovery U-Boot (`u-boot-spl.bin` and
-`u-boot.img`), which the USB station loads into RAM, and the **flasher**
-(`flasher/zImage`, `flasher/am335x-boneblack.dtb` and
-`flasher/initramfs.cpio.zst`), which the recovery U-Boot boots to write the
-eMMC. Both are independent of the image: the same ones flash any image.
+You supply three things to `stage.sh`: a **recovery directory** that holds
+the recovery U-Boot (`u-boot-spl.bin` and `u-boot.img`), which the USB
+station loads into RAM; a **flasher directory** (`zImage`,
+`am335x-boneblack.dtb` and `initramfs.cpio.zst`), which the recovery U-Boot
+boots to write the eMMC; and the image. The first two are independent of the
+image: the same ones flash any image.
 Ours come from `meta-hockey` in
 [yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky)
 (`u-boot-recovery` and `bbb-flasher-boot`, built with
 `core-image-minimal`), which puts them in
-`tmp/deploy/images/beaglebone-yocto/recovery/`.
+`tmp/deploy/images/beaglebone-yocto/bbb-recovery/recovery/` and
+`tmp/deploy/images/beaglebone-yocto/bbb-recovery/flasher/`.
 
 The flasher is the machine's own kernel with a busybox + zstd initramfs.
 Its `/init` only fetches the flash script named on the kernel command line
@@ -68,7 +69,7 @@ bootloader on the eMMC prints plain `2026.01`.
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
 | `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to zstd (copied if it already is) and computes its CRC32 and MD5 | |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
-| `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image and recovery U-Boot (arguments to `stage.sh`). | |
+| `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
 | `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, report | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
@@ -133,26 +134,27 @@ sudo, since the containers write there as root.
 ## Stage an image
 
 ```sh
-./stage.sh <recovery-dir> <image>
+./stage.sh <recovery-dir> <flasher-dir> <image>
 ```
 
-Both are required. For example, our Yocto build:
+All three are required. For example, our Yocto build:
 
 ```sh
 D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
-./stage.sh $D/recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
+./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher \
+    $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
 ```
 
-or any other image, with the same recovery directory:
+or any other image, with the same recovery and flasher directories:
 
 ```sh
-./stage.sh $D/recovery ~/Downloads/some-bbb-image.img.xz
+./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher ~/Downloads/some-bbb-image.img.xz
 ```
 
 - `<recovery-dir>` must hold `u-boot-spl.bin` and `u-boot.img`, copied to
-  `tftproot/recovery/` with `recovery.yaml`, and `flasher/zImage`,
-  `flasher/am335x-boneblack.dtb` and `flasher/initramfs.cpio.zst`, copied to
-  `tftproot/recovery/flasher/`.
+  `tftproot/recovery/` with `recovery.yaml`.
+- `<flasher-dir>` must hold `zImage`, `am335x-boneblack.dtb` and
+  `initramfs.cpio.zst`, copied to `tftproot/recovery/flasher/`.
 - `<image>` is written to the eMMC from sector 0, so it must be a
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
   tarball. It can be raw (`.img`, `.wic`, ...), zstd, gzip, xz or bzip2, or
@@ -302,8 +304,8 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   (`sudo iptables -S INPUT | grep <iface>`). After changing
   `BBB_HTTP_PORT`, run `stage.sh` again: the port is in `netflash.scr`.
 - **`NETFLASH-FAIL … could not fetch or boot the flasher`.** The recovery
-  U-Boot couldn't TFTP `recovery/flasher/*` (run `stage.sh` with a recovery
-  dir that has `flasher/`), or `bootz` failed (see the lines before it).
+  U-Boot couldn't TFTP `recovery/flasher/*` (run `stage.sh` again with
+  the flasher dir), or `bootz` failed (see the lines before it).
 - **`no eMMC found`.** The flasher kernel saw no `mmcblk` of type `MMC`. Look
   for `mmcblk` lines in the kernel log on the console.
 - **The board never gets a lease.** Check `docker logs bbb-flash-server` and
