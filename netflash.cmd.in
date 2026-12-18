@@ -7,6 +7,12 @@
 # never returns: a board must never go on to boot a half-written eMMC.
 # Power-cycle into recovery to retry.
 #
+# The write is verified by reading the eMMC back in parts (at most 256 MiB
+# each, so the read-back fits in RAM) and checking each part's CRC32.
+# stage.sh puts one line per part in place of the VERIFY placeholder below;
+# each runs only while nf_ok is still 1 and clears it on a failed read or
+# CRC mismatch.
+#
 # Hardware facts checked on a BBB with the 2026.01 recovery U-Boot:
 #  - USR LEDs USR0..USR3 = GPIO1_21..24 = U-Boot GPIOs 53..56
 #    (bank gpio@4804c000; the numeric names work with "gpio set").
@@ -20,7 +26,13 @@
 
 echo "== netflash @IMAGE@ @STAMP@ =="
 gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
-if mmc dev 1 && echo "netflash: fetching @FILE@ (@SIZE_H@ raw)" && tftp ${loadaddr} @FILE@ && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize} && mmc read ${loadaddr} 0 @BLOCKS@ && crc32 -v ${loadaddr} @SIZE@ @CRC@; then
+setenv nf_ok 0
+if mmc dev 1 && echo "netflash: fetching @FILE@ (@GZ_H@, @SIZE_H@ raw)" && tftp ${loadaddr} @FILE@ && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize}; then
+    setenv nf_ok 1
+    echo "netflash: verifying @SIZE_H@ in @PARTS@ part(s)"
+fi
+@VERIFY@
+if test "${nf_ok}" = 1; then
     gpio set 54; gpio set 55; gpio set 56
     echo "NETFLASH-OK @IMAGE@ crc32 @CRC@"
     setexpr sb *0x44E10040 % 0x20

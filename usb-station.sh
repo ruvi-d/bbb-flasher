@@ -41,7 +41,7 @@ BBB_UID="$(id -u)" BBB_GID="$(id -g)"
 export BBB_UID BBB_GID
 
 if [ ! -f "$BBB_TFTP_ROOT/recovery/recovery.yaml" ]; then
-	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <deploy-dir> first" >&2
+	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <image> first" >&2
 	exit 1
 fi
 if [ "$(docker inspect -f '{{.State.Running}}' bbb-flash-server 2>/dev/null)" != "true" ]; then

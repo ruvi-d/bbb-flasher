@@ -1,7 +1,9 @@
 # bbb-flasher
 
-Flashes the Yocto `core-image-minimal` image onto the **eMMC of BeagleBone
-Black boards over Ethernet**, with no SD card.
+Flashes a disk image onto the **eMMC of BeagleBone Black boards over
+Ethernet**, with no SD card. Any whole-disk image that boots a BBB from
+its eMMC works, such as our Yocto `core-image-minimal` build, within the
+size limits under [Stage an image](#stage-an-image).
 
 The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
 
@@ -9,21 +11,24 @@ The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
 Host PC
  ├─ server container (dnsmasq): DHCP + TFTP on the flashing NIC
  │     tftproot/netflash.scr          U-Boot script made by stage.sh
- │     tftproot/bbb-<crc32>.wic.gz    the image, named by its CRC
+ │     tftproot/bbb-<crc32>.img.gz    the image, named by its CRC
  └─ usb-station container (snagrecover)
           │ 1. board ROM (USB boot) ← recovery u-boot-spl.bin ← recovery u-boot.img
           ▼
 BBB: recovery U-Boot in RAM
           │ 2. dhcp → tftp netflash.scr → source       (over the RJ45 port)
-          │ 3. tftp bbb-<crc32>.wic.gz → gzwrite eMMC → read back → crc32 -v
+          │ 3. tftp bbb-<crc32>.img.gz → gzwrite eMMC → read back → crc32 -v
           │ 4. NETFLASH-OK → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-The Yocto side is `meta-hockey` in
-[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky). It provides
-`recovery/u-boot-spl.bin`, `recovery/u-boot.img` and the `.wic.gz` image.
+You supply two things to `stage.sh`: the image, and a directory with the
+**recovery U-Boot** (`u-boot-spl.bin` and `u-boot.img`) that the USB station
+loads into RAM to run the flash. The recovery U-Boot is independent of the
+image: the same one flashes any image. Ours comes from `meta-hockey` in
+[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky), which puts
+it in `tmp/deploy/images/beaglebone-yocto/recovery/`.
 Production boards run a stock U-Boot, so every re-flash goes through
 recovery: S2 at power-on, or the no-button wipe below.
 
@@ -39,9 +44,10 @@ bootloader on the eMMC prints plain `2026.01`.
 | File | What it does | Root? |
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP container | **sudo** |
-| `stage.sh` | Puts one Yocto build into `tftproot/`: image, `netflash.scr` with size and CRC, recovery binaries | no |
+| `stage.sh` | Puts an image and the recovery U-Boot into `tftproot/`, with a `netflash.scr` made for that image | no |
+| `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to one gzip member and computes its CRCs | |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
-| `bbb-flasher.conf` | Shared settings: LAN addresses, TFTP root, image name, snagboot version. Not the NIC: that is an argument to `setup.sh start`. | |
+| `bbb-flasher.conf` | Shared settings: LAN addresses, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image and recovery U-Boot (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot flashing script | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
 | `server/`, `usb-station/`, `docker-compose.yml` | The two containers | |
@@ -96,18 +102,51 @@ reboot, run `sudo ./setup.sh start <iface>` again.
 `start` and `stop` also hand `state/` and `logs/` back to the user who ran
 sudo, since the containers write there as root.
 
-## Stage each build
+## Stage an image
 
 ```sh
-./stage.sh ~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
+./stage.sh <recovery-dir> <image>
 ```
 
-This copies the latest `core-image-minimal-beaglebone-yocto.rootfs.wic.gz`
-(symlink followed) to `tftproot/bbb-<crc32>.wic.gz`, named by the CRC32 of
-the decompressed image. It fills that name, the raw size and the CRC into
-`netflash.scr`. It also copies the recovery binaries and `recovery.yaml` to
-`tftproot/recovery/`. `mkimage` runs inside the server image, so the host
-needs no `u-boot-tools`.
+Both are required. For example, our Yocto build:
+
+```sh
+D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
+./stage.sh $D/recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.gz
+```
+
+or any other image, with the same recovery U-Boot:
+
+```sh
+./stage.sh $D/recovery ~/Downloads/some-bbb-image.img.xz
+```
+
+- `<recovery-dir>` must hold `u-boot-spl.bin` and `u-boot.img`. They are
+  copied to `tftproot/recovery/` with `recovery.yaml`.
+- `<image>` is written to the eMMC from sector 0, so it must be a
+  whole-disk image (MBR, bootloader, partitions), not a rootfs or a
+  tarball. It can be raw (`.img`, `.wic`, ...), gzip, xz, bzip2 or zstd, or
+  a zip holding just the image. The format is detected from the contents,
+  and symlinks are followed. qcow2, VMDK, Android sparse and lz4 images are
+  refused with the command to convert them.
+
+U-Boot's `gzwrite` takes one gzip member, so a single-member gzip is copied
+as is and anything else is recompressed, which takes a while for a large
+image. The result is `tftproot/bbb-<crc32>.img.gz`, named by the
+CRC32 of the raw image. `netflash.scr` gets that name, the sizes, and one
+read-back-and-CRC step for each 256 MiB of the raw image. The conversion and
+`mkimage` run inside the server image, so the host needs no
+`u-boot-tools`, `xz` or `zstd`. The image is rebuilt if its Dockerfile
+changed.
+
+Limits, from the board's 512 MiB of RAM and its eMMC:
+- **gzip-compressed image at most 400 MiB.** The board fetches it whole
+  into RAM before writing. `stage.sh` refuses a bigger one. This is the
+  size after recompression: xz and zstd compress better than gzip, so an
+  `.img.xz` near the limit may not fit.
+- **Raw image no bigger than the eMMC** (about 3.5 GiB on a 4 GB BBB,
+  half that on the 2 GB rev B). `stage.sh` warns above 3.5 GiB. On a board
+  where it doesn't fit, the write fails with `NETFLASH-FAIL`.
 
 `stage.sh` can run while boards are flashing. Every file is renamed into
 place, the image before the script, so nothing is ever served half-copied.
@@ -136,7 +175,9 @@ Then put the board into USB boot mode in one of two ways.
 2. Hold S2, the button near the SD slot, and plug the mini-USB into the
    host. Release S2 after a second.
 3. The station logs `RECOVERED` within about 10 s. Netflash then takes about
-   20 s (TFTP of about 25 MB at about 3 MiB/s, then write and verify).
+   20 s for our 25 MB image (TFTP at about 3 MiB/s, then write and verify);
+   bigger images take longer: TFTP time for the `.img.gz`, plus writing
+   and reading back the raw image.
 4. At `NETFLASH-OK`, with all four USR LEDs on, **unplug and replug USB** to
    boot the eMMC. The board was strapped for USB boot, so it doesn't reset
    by itself.
@@ -151,7 +192,7 @@ cat /sys/block/mmcblk1/device/type        # must print MMC
 sudo dd if=/dev/zero of=/dev/mmcblk1 bs=1M count=1 conv=fsync && sudo reboot -f
 ```
 
-On our image, over the flashing LAN (`./setup.sh status` lists the leases).
+On our Yocto image, over the flashing LAN (`./setup.sh status` lists the leases).
 The ssh command hangs when the board reboots; that's expected.
 
 ```sh
@@ -178,7 +219,7 @@ it in.
 |---|---|
 | USR0 on, `== netflash <image> <date> ==` | netflash running |
 | USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified; resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | fetch, write or verify failed; the board halts on purpose and the eMMC may be partly written. Power-cycle into recovery (S2 + USB) to retry. |
+| USR0 blinking, `NETFLASH-FAIL` | fetch, write or verify failed (or the image doesn't fit the eMMC); the board halts on purpose and the eMMC may be partly written. Power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
 ## Troubleshooting
@@ -209,7 +250,7 @@ it in.
 
 ## Security
 
-The flashed image allows **root SSH with an empty password**, and dnsmasq
+Our Yocto image allows **root SSH with an empty password**, and dnsmasq
 answers every DHCP client on the flashing NIC. Whoever controls DHCP/TFTP on
 that LAN controls what gets written to a board in recovery. Keep the
 flashing LAN physically separate from every other network. `setup.sh`

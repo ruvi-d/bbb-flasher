@@ -174,7 +174,7 @@ start() {
   compose up -d --build server
 
   if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
-    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <deploy-dir> before flashing."
+    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <image> before flashing."
   fi
   echo "Done. Follow the server log with: docker logs -f bbb-flash-server"
 }
