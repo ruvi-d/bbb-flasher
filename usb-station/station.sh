@@ -1,0 +1,119 @@
+#!/bin/bash
+# Container entrypoint: AM335x USB recovery station.
+#
+# Does what snagboot's am335x_usb_setup.sh does, but inside this privileged
+# container instead of a root shell on the host:
+#   - creates network namespace $NETNS with the BOOTP/TFTP port redirects
+#     snagrecover expects (67->9067, 69->9069);
+#   - polls for the ROM (0451:6141) and SPL (0451:d022) USB-Ethernet gadgets,
+#     moves each new interface into $NETNS and gives it 192.168.0.100;
+#   - runs "snagrecover -s am3358" in a loop. Each run waits ~30 s for a
+#     board and fails when idle; that is expected and reported only as idle.
+# The namespace lives in this container's mount namespace, so it (and any
+# gadget interface still in it) goes away when the container stops.
+set -eu
+
+YAML="${1:-/recovery/recovery.yaml}"
+NETNS=snagbootnet
+SERVER_IP=192.168.0.100
+CLIENT_IP=192.168.0.101
+ROMUSB="451/6141/"
+SPLUSB="451/d022/"
+LOG=/logs/usb-station.log
+
+mkdir -p /logs
+log() { echo "$(date '+%F %T') [usb-station] $*" | tee -a "$LOG"; }
+
+if [ ! -f "$YAML" ]; then
+	log "ERROR: $YAML not found. Run ./stage.sh first."
+	exit 1
+fi
+
+poller_pid=""
+child_pid=""
+cleanup() {
+	trap - EXIT INT TERM
+	[ -n "$child_pid" ] && kill "$child_pid" 2>/dev/null || true
+	[ -n "$poller_pid" ] && kill "$poller_pid" 2>/dev/null || true
+	ip netns delete "$NETNS" 2>/dev/null || true
+	log "stopped"
+	exit 0
+}
+trap cleanup EXIT INT TERM
+
+ip netns delete "$NETNS" 2>/dev/null || true
+ip netns add "$NETNS"
+nsx() { ip netns exec "$NETNS" "$@"; }
+nsx ip link set lo up
+nsx iptables -t nat -A PREROUTING -p udp --dport 67 -j DNAT --to-destination :9067
+nsx iptables -t nat -A PREROUTING -p udp --dport 69 -j DNAT --to-destination :9069
+nsx iptables -t nat -A POSTROUTING -p udp --sport 9067 -j MASQUERADE --to-ports 67
+nsx iptables -t nat -A POSTROUTING -p udp --sport 9069 -j MASQUERADE --to-ports 69
+
+# Move a gadget interface from the host namespace into ours.
+grab() {
+	local ifname=$1 what=$2
+	ip link set "$ifname" down 2>/dev/null || true
+	if ip link set "$ifname" netns "$NETNS" 2>/dev/null; then
+		nsx ip link set "$ifname" up
+		nsx ip addr add "$SERVER_IP" dev "$ifname"
+		nsx ip route add 255.255.255.255 dev "$ifname"
+		nsx ip route add "$CLIENT_IP" dev "$ifname"
+		log "board $what gadget appeared as $ifname, moved into $NETNS"
+	fi
+}
+
+poll() {
+	local uevent ifname product
+	while true; do
+		for uevent in /sys/class/net/*/device/uevent; do
+			[ -e "$uevent" ] || continue
+			product=$(sed -n 's/^PRODUCT=//p' "$uevent" 2>/dev/null) || continue
+			ifname=${uevent#/sys/class/net/}; ifname=${ifname%%/*}
+			case "$product" in
+			"$ROMUSB"*) grab "$ifname" ROM ;;
+			"$SPLUSB"*) grab "$ifname" SPL ;;
+			esac
+		done
+		sleep 0.1
+	done
+}
+poll &
+poller_pid=$!
+
+log "ready: firmware $YAML, netns $NETNS"
+log "connect ONE board in USB boot mode at a time (S2 held, or blank eMMC)"
+
+idle=0
+while true; do
+	out=$(mktemp)
+	nsx snagrecover -s am3358 -f "$YAML" --netns "$NETNS" \
+		--loglevel info --logfile /logs/snagrecover.log >"$out" 2>&1 &
+	child_pid=$!
+	rc=0; wait "$child_pid" || rc=$?
+	child_pid=""
+	# tftpy warns about the read-only mount on every run; it only reads.
+	sed -i '/tftproot .* is not writable/d' "$out"
+	if [ "$rc" -eq 0 ]; then
+		log "RECOVERED: recovery U-Boot loaded into RAM, it now fetches netflash.scr"
+		idle=0
+	elif ! grep -q "Done installing firmware spl" "$out" &&
+	     grep -q "Timeout waiting for TFTP request" "$out"; then
+		# Idle: no board asked for firmware. Say so every ~5 minutes.
+		[ $((idle % 10)) -eq 0 ] && log "idle, waiting for a board"
+		idle=$((idle + 1))
+	elif grep -q "Done installing firmware spl" "$out" &&
+	     grep -q "Timeout waiting for TFTP request" "$out"; then
+		log "FAILED: SPL delivered, but it never asked for U-Boot over USB."
+		log "        Check the serial console; an SPL that boots over its RJ45 (CPSW)"
+		log "        instead of usb_ether gets netflash.scr from dnsmasq and halts."
+		sed 's/^/    /' "$out" >> "$LOG"
+		idle=0
+	else
+		log "snagrecover failed (rc=$rc):"
+		sed 's/^/    /' "$out" | tee -a "$LOG"
+		idle=0
+		sleep 1
+	fi
+	rm -f "$out"
+done
