@@ -1,0 +1,8 @@
+# snagrecover firmware config for the AM335x first stage (USB station).
+# stage.sh copies this next to u-boot-spl.bin and u-boot.img in
+# <tftp-root>/recovery/, so the paths are relative to this file.
+paths-relative-to: THIS_FILE
+spl:
+  path: u-boot-spl.bin
+u-boot:
+  path: u-boot.img

@@ -1,0 +1,4 @@
+# Generated at runtime by setup.sh / stage.sh / the containers
+/state/
+/tftproot/
+/logs/

@@ -1,0 +1,225 @@
+#!/usr/bin/env bash
+# Host-side setup for the BBB flashing LAN, and start/stop of the DHCP+TFTP
+# container. This is the only part that needs root.
+#
+# Usage:
+#   sudo ./setup.sh start <iface>   # static IP, firewall opening, start dnsmasq container
+#   sudo ./setup.sh stop [iface]    # undo all of it, stop the containers
+#   sudo ./setup.sh restart         # stop, then start again on the same iface
+#   ./setup.sh status               # show interface, container, leases, TFTP root
+#
+# <iface> is the NIC of the dedicated flashing LAN (see "ip -br link"); it is
+# required, there is no default. stop/restart/status use the interface the
+# last start recorded in /run/bbb-flasher.state; give stop an iface if that
+# file is gone (e.g. after a reboot).
+#
+# Nothing here routes or NATs: the flashing LAN stays isolated from the
+# host's other networks (no default route or DNS is handed out either).
+
+set -euo pipefail
+
+BBB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=bbb-flasher.conf
+. "$BBB_DIR/bbb-flasher.conf"
+export BBB_TFTP_ROOT
+
+STATE_FILE="/run/bbb-flasher.state"
+STATE_DIR="$BBB_DIR/state"
+
+usage() {
+  sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+require_cmds() {
+  local cmd missing=()
+  for cmd in "$@"; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "Missing required command(s): ${missing[*]}. See README prerequisites." >&2
+    exit 1
+  fi
+}
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "Must run as root: sudo $0 $*" >&2
+    exit 1
+  fi
+}
+
+compose() { ( cd "$BBB_DIR" && docker compose "$@" ); }
+
+# Interface recorded by the last start, or empty.
+recorded_iface() {
+  [[ -f "$STATE_FILE" ]] && sed -n 's/^link_iface=//p' "$STATE_FILE" || true
+}
+
+firewalld_running() {
+  command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
+}
+
+# INPUT rules for the flashing NIC. Host firewalls (ufw etc.) usually drop
+# unsolicited input, which would swallow DHCP (67) and TFTP (69) requests.
+# TFTP data and SSH replies come back as ESTABLISHED via conntrack.
+fw_rules() {
+  local op=$1 iface=$2
+  local rules=(
+    "-i $iface -p udp --dport 67 -j ACCEPT"
+    "-i $iface -p udp --dport 69 -j ACCEPT"
+    "-i $iface -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+  )
+  local r
+  for r in "${rules[@]}"; do
+    # shellcheck disable=SC2086
+    if [[ $op == add ]]; then
+      iptables -C INPUT $r 2>/dev/null || iptables -I INPUT 1 $r
+    else
+      while iptables -D INPUT $r 2>/dev/null; do :; done
+    fi
+  done
+}
+
+render_conf() {
+  local iface=$1
+  sed -e "s/@IFACE@/${iface}/g" \
+      -e "s/@DHCP_START@/${BBB_DHCP_START}/g" \
+      -e "s/@DHCP_END@/${BBB_DHCP_END}/g" \
+      -e "s/@NETMASK@/${BBB_NETMASK}/g" \
+      "$BBB_DIR/server/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
+}
+
+start() {
+  if [[ -z "${1:-}" ]]; then
+    echo "Missing interface: sudo $0 start <iface>   (the flashing LAN NIC, see 'ip -br link')" >&2
+    exit 1
+  fi
+  require_root start
+  require_cmds ip iptables sed docker
+  docker compose version >/dev/null 2>&1 || { echo "'docker compose' (v2) not found." >&2; exit 1; }
+
+  if [[ -f "$STATE_FILE" ]]; then
+    echo "Already running ($STATE_FILE exists). Run '$0 stop' first, or '$0 restart'." >&2
+    exit 1
+  fi
+
+  local iface="$1"
+  if ! ip link show "$iface" >/dev/null 2>&1; then
+    echo "Interface '$iface' not found." >&2
+    exit 1
+  fi
+  # Refuse the uplink: DHCP on the office network would be a very bad day.
+  if ip route show default | grep -qw "dev $iface"; then
+    echo "Interface '$iface' carries the default route; refusing to serve DHCP on it." >&2
+    exit 1
+  fi
+
+  echo "Flashing LAN on '$iface': ${BBB_HOST_IP}/${BBB_PREFIX}, DHCP ${BBB_DHCP_START}-${BBB_DHCP_END}"
+  echo "link_iface=${iface}" > "$STATE_FILE"
+
+  # Keep NetworkManager from running a DHCP client on it or dropping our IP.
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli device set "$iface" managed no 2>/dev/null || true
+  fi
+  ip addr replace "${BBB_HOST_IP}/${BBB_PREFIX}" dev "$iface"
+  ip link set "$iface" up
+
+  fw_rules add "$iface"
+
+  # firewalld keeps its own nftables table, where the iptables ACCEPTs above
+  # don't help; move the NIC into the trusted zone for this session only.
+  if firewalld_running; then
+    local prev_zone
+    prev_zone="$(firewall-cmd --get-zone-of-interface="$iface" 2>/dev/null || true)"
+    echo "prev_fw_zone=${prev_zone}" >> "$STATE_FILE"
+    firewall-cmd --zone=trusted --change-interface="$iface" >/dev/null
+  fi
+
+  # Directories the containers bind-mount, owned by the invoking user so
+  # stage.sh (no sudo) can write the TFTP root.
+  local owner="${SUDO_UID:-0}:${SUDO_GID:-0}"
+  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$BBB_DIR/logs"
+  chown "$owner" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_DIR/logs" "$STATE_DIR"
+  render_conf "$iface"
+
+  echo "Starting DHCP/TFTP container..."
+  compose up -d --build server
+
+  if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
+    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <deploy-dir> before flashing."
+  fi
+  echo "Done. Follow the server log with: docker logs -f bbb-flash-server"
+}
+
+stop() {
+  require_root stop
+  local iface="${1:-}"
+  if [[ -z "$iface" ]]; then
+    iface="$(recorded_iface)"
+  fi
+
+  echo "Stopping containers..."
+  compose --profile usb down || true
+
+  if [[ -z "$iface" ]]; then
+    echo "No interface recorded in $STATE_FILE and none given: containers stopped," >&2
+    echo "but the IP and firewall rules were left alone. Run: sudo $0 stop <iface>" >&2
+    exit 1
+  fi
+
+  fw_rules del "$iface"
+  if firewalld_running && [[ -f "$STATE_FILE" ]] && grep -q '^prev_fw_zone=' "$STATE_FILE"; then
+    local prev_zone
+    prev_zone="$(sed -n 's/^prev_fw_zone=//p' "$STATE_FILE")"
+    if [[ -n "$prev_zone" ]]; then
+      firewall-cmd --zone="$prev_zone" --change-interface="$iface" >/dev/null 2>&1 || true
+    else
+      firewall-cmd --zone=trusted --remove-interface="$iface" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  ip addr del "${BBB_HOST_IP}/${BBB_PREFIX}" dev "$iface" 2>/dev/null || true
+  if command -v nmcli >/dev/null 2>&1; then
+    nmcli device set "$iface" managed yes 2>/dev/null || true
+  fi
+  rm -f "$STATE_FILE"
+  echo "Done."
+}
+
+status() {
+  local iface
+  iface="$(recorded_iface)"
+  echo "== interface"
+  if [[ -n "$iface" ]]; then
+    ip -br addr show "$iface" 2>/dev/null || echo "$iface: not present"
+  else
+    echo "(not started: no $STATE_FILE)"
+  fi
+  echo "== containers"
+  docker ps -a --filter name=bbb-flash- --format '{{.Names}}\t{{.Status}}' || true
+  echo "== DHCP leases (expiry mac ip host)"
+  cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null | awk '{print $1, $2, $3, $4}' || true
+  echo "== TFTP root $BBB_TFTP_ROOT"
+  ls -la "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" 2>/dev/null || echo "(missing)"
+}
+
+restart() {
+  require_root restart
+  local iface
+  iface="$(recorded_iface)"
+  if [[ -z "$iface" ]]; then
+    echo "Not started (no $STATE_FILE); use: sudo $0 start <iface>" >&2
+    exit 1
+  fi
+  stop "$iface"
+  start "$iface"
+}
+
+case "${1:-}" in
+  -h|--help) usage ;;
+  start) start "${2:-}" ;;
+  stop) stop "${2:-}" ;;
+  restart) restart ;;
+  status) status ;;
+  *) usage >&2; exit 1 ;;
+esac

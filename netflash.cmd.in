@@ -1,0 +1,30 @@
+# netflash: U-Boot script that writes the staged image to the BBB eMMC.
+# stage.sh fills in the @...@ values and wraps it with mkimage into
+# netflash.scr. Run by the recovery U-Boot that snagrecover loads into RAM
+# (its bootcmd: dhcp; tftp netflash.scr; source). Shell is hush (old parser).
+#
+# On ANY failure (fetch, write or verify) it halts with USR0 blinking and
+# never returns: a board must never go on to boot a half-written eMMC.
+# Power-cycle into recovery to retry.
+#
+# Hardware facts checked on a BBB with the 2026.01 recovery U-Boot:
+#  - USR LEDs USR0..USR3 = GPIO1_21..24 = U-Boot GPIOs 53..56
+#    (bank gpio@4804c000; the numeric names work with "gpio set").
+#  - SYSBOOT[4:0] is latched in CONTROL_STATUS (0x44E10040). Read 0x0040033c
+#    with S2 released, so [4:0] = 0x1c = eMMC first; a warm "reset" keeps it
+#    and boots the eMMC. S2 held at power-on should give 0x18 (SPI0, MMC0,
+#    USB0, UART0; not yet observed): then the board must be power-cycled.
+#  - The default Ethernet device is the CPSW (ethernet@4a100000), not usb_ether.
+
+echo "== netflash @IMAGE@ @STAMP@ =="
+gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
+if mmc dev 1 && echo "netflash: fetching bbb.wic.gz (@SIZE_H@ raw)" && tftp ${loadaddr} bbb.wic.gz && echo "netflash: writing eMMC, do not power off" && gzwrite mmc 1 ${loadaddr} ${filesize} && mmc read ${loadaddr} 0 @BLOCKS@ && crc32 -v ${loadaddr} @SIZE@ @CRC@; then
+    gpio set 54; gpio set 55; gpio set 56
+    echo "NETFLASH-OK @IMAGE@ crc32 @CRC@"
+    setexpr sb *0x44E10040 % 0x20
+    if test "${sb}" = "1c"; then echo "netflash: resetting into the new image"; reset; fi
+    echo "NETFLASH: power-cycle the board with S2 released to boot the eMMC (SYSBOOT ${sb})"
+else
+    echo "NETFLASH-FAIL @IMAGE@"
+    while true; do gpio toggle 53; sleep 1; done
+fi

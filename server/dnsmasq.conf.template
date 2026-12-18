@@ -1,0 +1,33 @@
+# dnsmasq config for the BBB flashing LAN: DHCP + TFTP only.
+# setup.sh renders this into state/dnsmasq.conf (@...@ substituted from
+# bbb-flasher.conf); edit this template, not the rendered file.
+
+# No DNS: avoids clashing with systemd-resolved / the host resolver.
+port=0
+
+# Serve only the flashing NIC. The container uses host networking, so
+# without this dnsmasq would see every host interface. bind-dynamic copes
+# with the address appearing after start or the USB NIC re-enumerating.
+interface=@IFACE@
+except-interface=lo
+bind-dynamic
+
+dhcp-range=@DHCP_START@,@DHCP_END@,@NETMASK@,12h
+dhcp-authoritative
+# No default route and no DNS: the flashing LAN must not reach anything else.
+dhcp-option=option:router
+dhcp-option=option:dns-server
+
+# Boot file + siaddr (next-server = this host). The recovery U-Boot runs
+# "dhcp; tftp netflash.scr; source".
+dhcp-boot=netflash.scr
+
+enable-tftp
+tftp-root=/srv/bbb-flash
+
+dhcp-leasefile=/var/lib/misc/dnsmasq.leases
+# The container is the privilege boundary; staying root avoids permission
+# trouble with the bind-mounted lease dir and TFTP root.
+user=root
+
+log-dhcp
