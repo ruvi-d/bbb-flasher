@@ -65,20 +65,28 @@ recorded_iface() {
   [[ -f "$STATE_FILE" ]] && sed -n 's/^link_iface=//p' "$STATE_FILE" || true
 }
 
+# HTTP port the last start opened, or BBB_HTTP_PORT if none was recorded, so
+# stop removes the rule start added even if bbb-flasher.conf changed since.
+recorded_http_port() {
+  local p=""
+  [[ -f "$STATE_FILE" ]] && p="$(sed -n 's/^http_port=//p' "$STATE_FILE")"
+  echo "${p:-$BBB_HTTP_PORT}"
+}
+
 firewalld_running() {
   command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
 }
 
 # INPUT rules for the flashing NIC. Host firewalls (ufw etc.) usually drop
 # unsolicited input, which would swallow DHCP (67), TFTP (69) and the
-# flasher's HTTP (BBB_HTTP_PORT) requests. TFTP data and SSH replies come
-# back as ESTABLISHED via conntrack.
+# flasher's HTTP (BBB_HTTP_PORT, passed as $3) requests. TFTP data and SSH
+# replies come back as ESTABLISHED via conntrack.
 fw_rules() {
-  local op=$1 iface=$2
+  local op=$1 iface=$2 http_port=$3
   local rules=(
     "-i $iface -p udp --dport 67 -j ACCEPT"
     "-i $iface -p udp --dport 69 -j ACCEPT"
-    "-i $iface -p tcp --dport $BBB_HTTP_PORT -j ACCEPT"
+    "-i $iface -p tcp --dport $http_port -j ACCEPT"
     "-i $iface -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
   )
   local r
@@ -151,7 +159,7 @@ start() {
   fi
 
   echo "Flashing LAN on '$iface': ${BBB_HOST_IP}/${BBB_PREFIX}, DHCP ${BBB_DHCP_START}-${BBB_DHCP_END}, HTTP port ${BBB_HTTP_PORT}"
-  echo "link_iface=${iface}" > "$STATE_FILE"
+  printf 'link_iface=%s\nhttp_port=%s\n' "$iface" "$BBB_HTTP_PORT" > "$STATE_FILE"
 
   # Keep NetworkManager from running a DHCP client on it or dropping our IP.
   if command -v nmcli >/dev/null 2>&1; then
@@ -160,7 +168,7 @@ start() {
   ip addr replace "${BBB_HOST_IP}/${BBB_PREFIX}" dev "$iface"
   ip link set "$iface" up
 
-  fw_rules add "$iface"
+  fw_rules add "$iface" "$BBB_HTTP_PORT"
 
   # firewalld keeps its own nftables table, where the iptables ACCEPTs above
   # don't help; move the NIC into the trusted zone for this session only.
@@ -173,8 +181,8 @@ start() {
 
   # Directories the containers bind-mount, owned by the invoking user so
   # stage.sh (no sudo) can write the TFTP root.
-  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$LOG_DIR"
-  chown "$OWNER" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery"
+  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/flasher" "$LOG_DIR"
+  chown "$OWNER" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/flasher"
   render_conf "$iface"
   give_back "$STATE_DIR" "$LOG_DIR"
 
@@ -184,7 +192,7 @@ start() {
   compose up -d server http
 
   if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
-    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <flasher-dir> <image> before flashing."
+    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <bbb-recovery-dir> <image> before flashing."
   fi
   echo "Done. Follow the logs with: docker logs -f bbb-flash-server (DHCP/TFTP)"
   echo "      and docker logs -f bbb-flash-http (flasher downloads and results)"
@@ -207,7 +215,7 @@ stop() {
     exit 1
   fi
 
-  fw_rules del "$iface"
+  fw_rules del "$iface" "$(recorded_http_port)"
   if firewalld_running && [[ -f "$STATE_FILE" ]] && grep -q '^prev_fw_zone=' "$STATE_FILE"; then
     local prev_zone
     prev_zone="$(sed -n 's/^prev_fw_zone=//p' "$STATE_FILE")"
@@ -239,8 +247,8 @@ status() {
   docker ps -a --filter name=bbb-flash- --format '{{.Names}}\t{{.Status}}' || true
   echo "== DHCP leases (expiry mac ip host)"
   cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null | awk '{print $1, $2, $3, $4}' || true
-  echo "== TFTP/HTTP root $BBB_TFTP_ROOT (HTTP on ${BBB_HOST_IP}:${BBB_HTTP_PORT})"
-  ls -la "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/recovery/flasher" 2>/dev/null || echo "(missing)"
+  echo "== TFTP/HTTP root $BBB_TFTP_ROOT (HTTP on ${BBB_HOST_IP}:$(recorded_http_port))"
+  ls -la "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/flasher" 2>/dev/null || echo "(missing)"
   echo "== last flash reports ($LOG_DIR/flash-reports.log)"
   tail -n 10 "$LOG_DIR/flash-reports.log" 2>/dev/null || echo "(none yet)"
 }

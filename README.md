@@ -13,7 +13,7 @@ The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
 Host PC
  ├─ server container (dnsmasq): DHCP + TFTP on the flashing NIC
  │     tftproot/netflash.scr          U-Boot script made by stage.sh
- │     tftproot/recovery/flasher/     flasher kernel, DTB and initramfs
+ │     tftproot/flasher/              flasher kernel, DTB and initramfs
  ├─ http container (httpd.py): HTTP on the flashing NIC's address
  │     tftproot/flash-<crc32>.sh      flash script made by stage.sh
  │     tftproot/bbb-<crc32>.img.zst   the image, named by its CRC
@@ -27,30 +27,33 @@ BBB: recovery U-Boot in RAM
           ▼
 BBB: flasher Linux in RAM (busybox initramfs)
           │ 4. wget flash-<crc32>.sh → run it
-          │ 5. wget bbb-<crc32>.img.zst | zstd -d > eMMC → read back → md5
+          │ 5. clear the eMMC boot area
+          │    wget bbb-<crc32>.img.zst | zstd -d → first MiB to RAM, rest to eMMC
+          │    read back → md5 → write the first MiB (boot area) last
           │ 6. NETFLASH-OK → report → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-You supply three things to `stage.sh`: a **recovery directory** that holds
-the recovery U-Boot (`u-boot-spl.bin` and `u-boot.img`), which the USB
-station loads into RAM; a **flasher directory** (`zImage`,
-`am335x-boneblack.dtb` and `initramfs.cpio.zst`), which the recovery U-Boot
-boots to write the eMMC; and the image. The first two are independent of the
-image: the same ones flash any image.
-Ours come from `meta-hockey` in
-[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky)
-(`u-boot-recovery` and `bbb-flasher-boot`, built with
-`core-image-minimal`), which puts them in
-`tmp/deploy/images/beaglebone-yocto/bbb-recovery/recovery/` and
-`tmp/deploy/images/beaglebone-yocto/bbb-recovery/flasher/`.
+You give `stage.sh` the image and a **`bbb-recovery` folder**, which holds
+two parts that don't depend on the image (the same ones flash any image):
+- `recovery/`: the recovery U-Boot (`u-boot-spl.bin` and `u-boot.img`),
+  which the USB station loads into RAM;
+- `flasher/`: the flasher (`zImage`, `am335x-boneblack.dtb` and
+  `initramfs.cpio.zst`), which the recovery U-Boot boots to write the eMMC.
 
-The flasher is the machine's own kernel with a busybox + zstd initramfs.
-Its `/init` only fetches the flash script named on the kernel command line
-and runs it. All the flash logic is in that script, rendered by `stage.sh`
-from `flash.sh.in`, so changing how boards are flashed needs no Yocto
-rebuild.
+Ours comes from `meta-hockey` in
+[yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky):
+`bitbake bbb-recovery` builds it, independently of any image, into
+`tmp/deploy/images/beaglebone-yocto/bbb-recovery/`.
+
+The flasher is its own kernel (`linux-yocto-flasher`: linux-yocto plus
+`flasher.cfg`, which builds in what the flasher needs and pins the watchdog
+handling it relies on) with a busybox + zstd initramfs
+(`bbb-flasher-initramfs`). Its `/init` only fetches the flash script named
+on the kernel command line and runs it. All the flash logic is in that
+script, rendered by `stage.sh` from `flash.sh.in`, so changing how boards
+are flashed needs no Yocto rebuild.
 Production boards run a stock U-Boot, so every re-flash goes through
 recovery: S2 at power-on, or the no-button wipe below.
 
@@ -65,7 +68,7 @@ bootloader on the eMMC prints plain `2026.01`.
 
 | File | What it does | Root? |
 |---|---|---|
-| `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP container | **sudo** |
+| `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP and HTTP containers | **sudo** |
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
 | `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to zstd (copied if it already is) and computes its CRC32 and MD5 | |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
@@ -134,27 +137,31 @@ sudo, since the containers write there as root.
 ## Stage an image
 
 ```sh
-./stage.sh <recovery-dir> <flasher-dir> <image>
+./stage.sh <bbb-recovery-dir> <image>
+./stage.sh <recovery-dir> <flasher-dir> <image>   # the same, with the two parts given separately
 ```
 
-All three are required. For example, our Yocto build:
+For example, our Yocto build:
 
 ```sh
 D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
-./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher \
-    $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
+./stage.sh $D/bbb-recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
 ```
 
-or any other image, with the same recovery and flasher directories:
+or any other image, with the same `bbb-recovery` folder:
 
 ```sh
-./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher ~/Downloads/some-bbb-image.img.xz
+./stage.sh $D/bbb-recovery ~/Downloads/some-bbb-image.img.xz
 ```
 
-- `<recovery-dir>` must hold `u-boot-spl.bin` and `u-boot.img`, copied to
-  `tftproot/recovery/` with `recovery.yaml`.
-- `<flasher-dir>` must hold `zImage`, `am335x-boneblack.dtb` and
-  `initramfs.cpio.zst`, copied to `tftproot/recovery/flasher/`.
+- `<bbb-recovery-dir>` must hold `recovery/` and `flasher/`; it is the first
+  form whenever the first argument has both.
+- `<recovery-dir>` (`bbb-recovery/recovery`) must hold `u-boot-spl.bin` and
+  `u-boot.img`, copied to `tftproot/recovery/` with `recovery.yaml`. The USB
+  station mounts only this directory.
+- `<flasher-dir>` (`bbb-recovery/flasher`) must hold `zImage`,
+  `am335x-boneblack.dtb` and `initramfs.cpio.zst`, copied to
+  `tftproot/flasher/`.
 - `<image>` is written to the eMMC from sector 0, so it must be a
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
   tarball. It can be raw (`.img`, `.wic`, ...), zstd, gzip, xz or bzip2, or
@@ -175,7 +182,8 @@ changed.
 The only limit is the eMMC: the **raw image must fit on it** (about 3.5 GiB
 on a 4 GB BBB, half that on the 2 GB rev B). `stage.sh` warns above
 3.5 GiB, and the flash script refuses an image bigger than the board's
-eMMC before writing anything (`NETFLASH-FAIL`).
+eMMC before writing anything (`NETFLASH-FAIL`). `stage.sh` also refuses an
+image of 1 MiB or less, since that can't be a whole-disk image.
 
 `stage.sh` can run while boards are flashing. Every file is renamed into
 place, the image first, then the flash script, then `netflash.scr`, so
@@ -192,6 +200,15 @@ board that enters recovery runs it. The flasher's busybox is minimal: no
 `blockdev`, `devmem`, `head -c` or `dd` flags beyond `bs`, `count`, `skip`
 and `seek`. It halts on any failure and must never return or reboot after a
 partial write.
+
+Keep the write order: the script zeroes the eMMC's first MiB (the MBR and
+the four raw-boot slots the AM335x ROM checks, at 0, 128, 256 and 384 KiB)
+before writing anything else, keeps the image's first MiB in RAM, writes
+the rest from 1 MiB, verifies the whole image (the first MiB from RAM, the
+rest read back from the eMMC), and only then writes the first MiB. Until
+that last step the eMMC doesn't boot, so whatever interrupts a flash (a
+failure, power loss, a watchdog reset) leaves the board falling through to
+USB boot instead of booting a half-written image.
 
 ## Flash boards
 
@@ -252,9 +269,14 @@ fails, the board is still recoverable with S2 + USB.
 A board that stalls **before** the recovery U-Boot runs (for example in
 SPL) is reset by the ROM watchdog after about 4 minutes, which retries the
 whole sequence. A `NETFLASH-FAIL` halt is different: the recovery U-Boot
-keeps the watchdog fed, and the flasher kernel's watchdog driver keeps it
-from firing (checked: the flasher ran for minutes without a reset), so the
-board stays halted until you power-cycle it.
+starts the watchdog (60 s) and feeds it, and the flasher kernel keeps
+feeding it for as long as it runs (`meta-hockey`'s `flasher.cfg` pins
+`CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` with no open timeout, and
+`CONFIG_PANIC_TIMEOUT=0`), so the board stays halted until you power-cycle
+it. If the kernel itself dies (a panic), the watchdog does reset the board
+after 60 s; by then the eMMC boot area is clear unless the image was
+already verified, so the board falls through to USB boot rather than
+booting a half-written image.
 
 A board with a truly blank eMMC behaves like the no-button case: just plug
 it in.
@@ -265,15 +287,17 @@ it in.
 |---|---|
 | USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
+| USR0 on, `netflash: clearing the eMMC boot area` | from here until the boot area is written last, the eMMC doesn't boot |
 | USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
+| USR0 on, `netflash: verified, writing the boot area` | the image is verified; its first MiB goes in last |
 | USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC); resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose and the eMMC may be partly written. Power-cycle into recovery (S2 + USB) to retry. |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If anything was written, the eMMC boot area is clear (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
-In the flasher, the LEDs need the kernel's LED class (`meta-hockey`'s
-`bbb-leds.cfg` enables it). Without it, the U-Boot steps still light USR0,
-but `NETFLASH-OK` and `NETFLASH-FAIL` show only on the console and in
-`logs/flash-reports.log`.
+In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
+`flasher.cfg` builds into the flasher kernel. With another flasher kernel
+that lacks it, the U-Boot steps still light USR0, but `NETFLASH-OK` and
+`NETFLASH-FAIL` show only on the console and in `logs/flash-reports.log`.
 
 Every flasher result, OK or FAIL, is also POSTed to the host and appended
 to `logs/flash-reports.log`, one line per board with its MAC, image, CRC,
@@ -304,8 +328,8 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   (`sudo iptables -S INPUT | grep <iface>`). After changing
   `BBB_HTTP_PORT`, run `stage.sh` again: the port is in `netflash.scr`.
 - **`NETFLASH-FAIL … could not fetch or boot the flasher`.** The recovery
-  U-Boot couldn't TFTP `recovery/flasher/*` (run `stage.sh` again with
-  the flasher dir), or `bootz` failed (see the lines before it).
+  U-Boot couldn't TFTP `flasher/*` (run `stage.sh` again with the
+  `bbb-recovery` folder), or `bootz` failed (see the lines before it).
 - **`no eMMC found`.** The flasher kernel saw no `mmcblk` of type `MMC`. Look
   for `mmcblk` lines in the kernel log on the console.
 - **The board never gets a lease.** Check `docker logs bbb-flash-server` and

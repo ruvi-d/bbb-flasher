@@ -2,19 +2,24 @@
 # Stage a disk image, the recovery bootloaders and the flasher into the
 # TFTP/HTTP root served on the flashing LAN.
 #
-# Usage: ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
+# Usage: ./stage.sh [-h] <bbb-recovery-dir> <image> [tftp-root]
+#        ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
 #
-#   <recovery-dir>  the recovery U-Boot the USB station loads
-#                   (Yocto: .../beaglebone-yocto/bbb-recovery/recovery):
+#   <bbb-recovery-dir>  the folder meta-hockey's "bitbake bbb-recovery"
+#                   deploys (.../deploy/images/beaglebone-yocto/bbb-recovery),
+#                   holding the two below as recovery/ and flasher/
+#   <recovery-dir>  the recovery U-Boot the USB station loads:
 #                     u-boot-spl.bin, u-boot.img
-#   <flasher-dir>   the flasher kernel + initramfs netflash.scr boots
-#                   (Yocto: .../beaglebone-yocto/bbb-recovery/flasher):
+#   <flasher-dir>   the flasher kernel + initramfs netflash.scr boots:
 #                     zImage, am335x-boneblack.dtb, initramfs.cpio.zst
 #   <image>         whole-disk image to write to the eMMC from sector 0:
 #                   raw (.img, .wic, ...), or compressed with zstd, gzip, xz
 #                   or bzip2, or a zip holding just that file. The format is
 #                   told by its contents, not its name. Symlinks are followed.
 #   [tftp-root]     defaults to BBB_TFTP_ROOT from bbb-flasher.conf
+#
+# The first form is used when the first argument has both recovery/ and
+# flasher/ in it.
 #
 # The board streams the image over HTTP and writes it as it arrives, so the
 # only limit is the eMMC: the raw image must fit (about 3.5 GiB on a 4 GB BBB).
@@ -29,7 +34,7 @@
 #   recovery/u-boot-spl.bin    first stage for the USB station
 #   recovery/u-boot.img
 #   recovery/recovery.yaml
-#   recovery/flasher/{zImage,am335x-boneblack.dtb,initramfs.cpio.zst}
+#   flasher/{zImage,am335x-boneblack.dtb,initramfs.cpio.zst}   (TFTP)
 #
 # Safe to run while boards are flashing: the image and flash script the
 # previous netflash.scr names are kept, so a board that already fetched that
@@ -43,31 +48,45 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1
 die() { echo "$*" >&2; exit 1; }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
-[ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
 
 BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
 
-REC="$1"
-FLASHER="$2"
-IMG="$3"
-TFTP="${4:-$BBB_TFTP_ROOT}"
 FLASHER_FILES="zImage am335x-boneblack.dtb initramfs.cpio.zst"
+YOCTO_HINT="In Yocto, \"bitbake bbb-recovery\" (meta-hockey) deploys both to
+tmp/deploy/images/beaglebone-yocto/bbb-recovery/{recovery,flasher}."
+
+if [ -n "${BBB_STAGE_INNER:-}" ]; then
+	# Re-run in the container by the host side below: always four arguments.
+	REC="$1" FLASHER="$2" IMG="$3" TFTP="$4"
+elif [ $# -ge 1 ] && [ -d "$1/recovery" ] && [ -d "$1/flasher" ]; then
+	[ $# -ge 2 ] && [ $# -le 3 ] || { usage >&2; exit 1; }
+	REC="$1/recovery" FLASHER="$1/flasher" IMG="$2" TFTP="${3:-$BBB_TFTP_ROOT}"
+else
+	if [ $# -eq 2 ]; then
+		die "'$1' has no recovery/ and flasher/ in it: give the bbb-recovery dir, or
+the recovery dir and the flasher dir, before the image.
+$YOCTO_HINT"
+	fi
+	[ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
+	REC="$1" FLASHER="$2" IMG="$3" TFTP="${4:-$BBB_TFTP_ROOT}"
+fi
 
 # --- host side: re-run this script inside the toolbox container ----------
 if [ -z "${BBB_STAGE_INNER:-}" ]; then
 	[ -e "$REC" ] || die "recovery dir '$REC' not found"
 	[ -d "$REC" ] || die "'$REC' is not a directory: give the recovery dir first, then the flasher dir, then the image"
 	for f in u-boot-spl.bin u-boot.img; do
-		[ -f "$REC/$f" ] || die "$REC/$f not found: the recovery dir must hold u-boot-spl.bin and u-boot.img"
+		[ -f "$REC/$f" ] || die "$REC/$f not found: the recovery dir must hold u-boot-spl.bin and u-boot.img.
+$YOCTO_HINT"
 	done
 	[ -e "$FLASHER" ] || die "flasher dir '$FLASHER' not found"
 	[ -d "$FLASHER" ] || die "'$FLASHER' is not a directory: give the recovery dir first, then the flasher dir, then the image"
 	for f in $FLASHER_FILES; do
 		[ -f "$FLASHER/$f" ] || die "$FLASHER/$f not found: the flasher dir must hold
 zImage, am335x-boneblack.dtb and initramfs.cpio.zst.
-In Yocto, meta-hockey's bbb-flasher-boot recipe deploys them (bitbake core-image-minimal builds it)."
+$YOCTO_HINT"
 	done
 	[ -e "$IMG" ] || die "image '$IMG' not found"
 	[ -f "$IMG" ] || die "image '$IMG' is not a regular file"
@@ -117,7 +136,7 @@ esac
 [ "$(od -An -tx1 -N4 "$FLASHER/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
 	echo "WARNING: $FLASHER/initramfs.cpio.zst is not zstd-compressed" >&2
 
-mkdir -p "$TFTP/recovery/flasher"
+mkdir -p "$TFTP/recovery" "$TFTP/flasher"
 tmp="$TFTP/.stage.$$"
 mkdir "$tmp"
 trap 'rm -rf "$tmp"' EXIT
@@ -129,6 +148,10 @@ set -- $OUT
 SIZE=$1 CRC=$2 MD5=$3 ZSIZE=$4 FORMAT=$5 HOW=$6
 FILE="bbb-$CRC.img.zst"
 SCRIPT="flash-$CRC.sh"
+
+# The flasher holds the image's first MiB (the boot area) back until the
+# rest is verified, so a whole-disk image is bigger than that.
+[ "$SIZE" -gt 1048576 ] || die "raw image is only $SIZE bytes: not a whole-disk image"
 
 if [ "$SIZE" -gt $((3584 * 1024 * 1024)) ]; then
 	echo "WARNING: raw image is $((SIZE / 1024 / 1024)) MiB, more than a 4 GB BBB eMMC holds" >&2
@@ -162,8 +185,14 @@ mkimage -A arm -O linux -T script -C none -n "netflash $STAMP" \
 # The CRC the live netflash.scr names (empty if none): a board may have
 # fetched that script already and still need its flash script and image.
 PREV=""
+PREV_OLD_FLASHER=""
 if [ -f "$TFTP/netflash.scr" ]; then
 	PREV="$(grep -oE '(flash|bbb)-[0-9a-f]{8}' "$TFTP/netflash.scr" | head -n 1 | sed 's/.*-//')" || true
+	# Before the flasher moved to flasher/, netflash.scr booted it from
+	# recovery/flasher/.
+	if grep -q 'recovery/flasher/' "$TFTP/netflash.scr"; then
+		PREV_OLD_FLASHER=1
+	fi
 fi
 
 # Everything is staged in $tmp (same filesystem) and renamed into place, so
@@ -177,7 +206,7 @@ for f in u-boot-spl.bin u-boot.img recovery.yaml; do
 	mv -f "$tmp/recovery/$f" "$TFTP/recovery/$f"
 done
 for f in $FLASHER_FILES; do
-	mv -f "$tmp/flasher/$f" "$TFTP/recovery/flasher/$f"
+	mv -f "$tmp/flasher/$f" "$TFTP/flasher/$f"
 done
 # Image, then flash script, then netflash.scr: nothing may name a file that
 # isn't there yet.
@@ -198,6 +227,17 @@ for f in "$TFTP"/bbb-*.img.zst "$TFTP"/flash-*.sh "$TFTP"/bbb-*.img.gz "$TFTP"/b
 	rm -f "$f"
 	echo "Removed old $n"
 done
+# The flasher used to live in recovery/flasher/, inside the directory the
+# USB station mounts. Remove it, unless the previous netflash.scr still
+# boots it from there; then the next stage.sh does.
+if [ -d "$TFTP/recovery/flasher" ]; then
+	if [ -n "$PREV_OLD_FLASHER" ]; then
+		echo "Kept:   recovery/flasher/ (named by the previous netflash.scr; the next stage.sh removes it)"
+	else
+		rm -rf "$TFTP/recovery/flasher"
+		echo "Removed old recovery/flasher/ (the flasher is in flasher/ now)"
+	fi
+fi
 
 echo "Format: $FORMAT, $HOW (zstd, $((ZSIZE / 1024 / 1024)) MiB)"
 echo "Built:  $STAMP"
@@ -205,5 +245,5 @@ echo "Raw:    $SIZE bytes"
 echo "CRC32:  $CRC"
 echo "MD5:    $MD5 (checked by the board after writing)"
 [ -n "$PREV" ] && [ "$PREV" != "$CRC" ] && echo "Kept:   files for $PREV (named by the previous netflash.scr)"
-cd "$TFTP" && ls -l "$FILE" "$SCRIPT" netflash.scr recovery/*.* recovery/flasher/* | sed 's/^/  /'
+cd "$TFTP" && ls -l "$FILE" "$SCRIPT" netflash.scr recovery/*.* flasher/* | sed 's/^/  /'
 dumpimage -l "$TFTP/netflash.scr" | sed 's/^/  /'

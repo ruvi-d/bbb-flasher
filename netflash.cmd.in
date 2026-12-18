@@ -4,10 +4,11 @@
 # that snagrecover loads into RAM (its bootcmd: dhcp; tftp netflash.scr;
 # source). Shell is hush (old parser).
 #
-# The flasher's /init fetches flash-@CRC@.sh from the host over HTTP (the
-# URL is on the kernel command line) and runs it: it streams the image onto
-# the eMMC, reads it back and checks its MD5, then resets into the new image
-# or asks for a power-cycle. The script and the image are named by the
+# The flasher (flasher/ in the TFTP root) is the kernel, DTB and initramfs
+# from meta-hockey's bbb-recovery. Its /init fetches flash-@CRC@.sh from the
+# host over HTTP (the URL is on the kernel command line) and runs it: it
+# streams the image onto the eMMC, reads it back and checks its MD5, then
+# resets into the new image or asks for a power-cycle. The script and the image are named by the
 # image's CRC32, so a board that fetched this script gets the matching
 # flash script and image even if stage.sh runs again meanwhile.
 #
@@ -35,7 +36,7 @@ echo "== netflash @IMAGE@ @STAMP@ =="
 gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
 setexpr sb *0x44E10040 % 0x20
 echo "netflash: fetching the flasher for @FILE@ (@ZST_H@, @SIZE_H@ raw)"
-if tftp ${kernel_addr_r} recovery/flasher/zImage && tftp ${fdt_addr_r} recovery/flasher/am335x-boneblack.dtb && tftp ${ramdisk_addr_r} recovery/flasher/initramfs.cpio.zst; then
+if tftp ${kernel_addr_r} flasher/zImage && tftp ${fdt_addr_r} flasher/am335x-boneblack.dtb && tftp ${ramdisk_addr_r} flasher/initramfs.cpio.zst; then
     setenv bootargs "console=ttyS0,115200n8 ip=${ipaddr}:${serverip}::${netmask}::eth0:off bbbflash.url=http://${serverip}:@HTTP_PORT@/flash-@CRC@.sh bbbflash.sysboot=${sb}"
     echo "netflash: booting the flasher"
     bootz ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r}
