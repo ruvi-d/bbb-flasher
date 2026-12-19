@@ -18,6 +18,11 @@
 # such cleanup and may leave a half-written image that boots: use S2 + USB
 # to recover such a board.
 #
+# Once the image is verified, the eMMC's boot0 and boot1 hardware partitions
+# are zeroed, so the board does not keep the old install's U-Boot
+# environment (the OTA build keeps its A/B state there). If they can't be
+# zeroed, it's a failure, and the boot area is cleared as above.
+#
 # On ANY failure it halts with NETFLASH-FAIL and never returns or reboots.
 # Power-cycle into recovery to retry. Every outcome is POSTed to the host's
 # /report, which appends it to logs/flash-reports.log.
@@ -122,6 +127,55 @@ flush() {
 	echo 3 > /proc/sys/vm/drop_caches
 }
 
+# Zeroes the eMMC's boot hardware partitions (<eMMC>boot0 and boot1), whole,
+# and reads them back. The OTA build keeps its U-Boot environment, and with
+# it the OTA state (slot, bootcount, pending update), in boot1; the image
+# only covers the user area, so without this a reflashed board would carry
+# the previous install's state over. Nothing uses boot0, but clearing it
+# costs nothing and resets the board fully. A non-OTA image keeps its
+# environment on its FAT partition and is not affected.
+# The kernel makes these partitions read-only (force_ro) by default. One that
+# doesn't exist, or whose force_ro can't be cleared, is skipped with a
+# message. One that could be unlocked but not zeroed fails the flash: the
+# image is fine, but the board would boot it with stale OTA state, so the
+# boot area is cleared as for a failed write.
+# Sets HWBOOT to the partitions it zeroed.
+HWBOOT=""
+clear_hwboot() {
+	for p in boot0 boot1; do
+		b="$EMMC$p"
+		ro="/sys/block/$b/force_ro"
+		if [ ! -d "/sys/block/$b" ]; then
+			echo "netflash: /dev/$EMMC has no $p partition, skipped"
+			continue
+		fi
+		[ -b "/dev/$b" ] || hwboot_fail "/dev/$b is missing from /dev"
+		if ! { echo 0 > "$ro"; } 2>/dev/null; then
+			echo "netflash: /dev/$b can't be made writable (force_ro), skipped"
+			continue
+		fi
+		# Whole 512-byte sectors, the partition's exact size.
+		secs="$(cat "/sys/block/$b/size")"
+		if ! dd if=/dev/zero of="/dev/$b" bs=512 count="$secs" 2>/tmp/dd.err; then
+			err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
+			hwboot_fail "zeroing /dev/$b failed${err:+ ($err)}"
+		fi
+		flush
+		got="$(dd if="/dev/$b" bs=512 count="$secs" 2>/dev/null | md5)"
+		want="$(dd if=/dev/zero bs=512 count="$secs" 2>/dev/null | md5)"
+		[ "$got" = "$want" ] || hwboot_fail "/dev/$b reads back non-zero after zeroing"
+		echo 1 > "$ro" 2>/dev/null
+		echo "netflash: /dev/$b zeroed ($((secs / 2)) KiB)"
+		HWBOOT="${HWBOOT:+$HWBOOT }$b"
+	done
+}
+
+hwboot_fail() {
+	echo 1 > "$ro" 2>/dev/null
+	clear_boot
+	fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
+}
+
 echo "== netflash $IMAGE $STAMP (flasher) =="
 led heartbeat 1; led mmc0 0; led usr2 0; led usr3 0
 
@@ -166,10 +220,13 @@ if [ "$GOT" != "$MD5" ]; then
 	clear_boot
 	fail "verify failed: md5 $GOT, expected $MD5 (the eMMC holds a bad image, its boot area is cleared)"
 fi
+echo "netflash: md5 verified, clearing the boot hardware partitions"
+
+clear_hwboot
 
 led heartbeat 1; led mmc0 1; led usr2 1; led usr3 1
 echo "NETFLASH-OK $IMAGE crc32 $CRC"
-report OK "md5 $MD5 verified"
+report OK "md5 $MD5 verified, ${HWBOOT:-no boot partitions} zeroed"
 
 if [ "$SYSBOOT" = "1c" ]; then
 	echo "netflash: resetting into the new image"

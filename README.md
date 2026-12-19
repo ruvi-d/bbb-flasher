@@ -29,6 +29,7 @@ BBB: flasher Linux in RAM (busybox initramfs)
           │ 4. wget flash-<crc32>.sh → run it
           │ 5. wget bbb-<crc32>.img.zst | zstd -d → eMMC
           │    read back → md5   (any failure: clear the eMMC boot area)
+          │    zero eMMC boot0/boot1 (old U-Boot environment, OTA state)
           │ 6. NETFLASH-OK → report → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
@@ -72,7 +73,7 @@ bootloader on the eMMC prints plain `2026.01`.
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
-| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, report | |
+| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, report | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
 | `server/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
 | `server/`, `usb-station/`, `docker-compose.yml` | The three containers (`server` and `http` share one image) | |
@@ -196,6 +197,22 @@ of booting a bad image. A flash cut short by power loss or a reset gets no
 such cleanup: the eMMC may hold a half-written image that boots, so recover
 that board with S2 + USB.
 
+Once the image is verified, the script also zeroes the eMMC's **boot
+hardware partitions**, `mmcblk1boot0` and `mmcblk1boot1` (named after
+whichever `mmcblk` is the eMMC), whole, and reads them back. The image only
+covers the eMMC's user area, and the OTA build (`bbb-ota` in
+yocto-hockey-poky) keeps its U-Boot environment, and with it the A/B slot
+and update state, in `boot1`. Without this a reflashed board would keep the
+previous install's state: boot slot B, or try to finish or roll back an
+update that no longer exists. After the clear, U-Boot reports a bad
+environment CRC on the first boot and uses its default one; that is
+expected. The non-OTA image keeps its environment in a file on its FAT
+partition and isn't affected. A device without boot partitions, or whose
+`force_ro` can't be cleared, is skipped with a message. If a partition can
+be unlocked but not zeroed, the flash fails (`NETFLASH-FAIL`) and the user
+area's boot area is cleared as above, since the board would otherwise boot
+the new image with the old state.
+
 ## Flash boards
 
 Start the station and leave it running:
@@ -273,8 +290,8 @@ it in.
 | USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
 | USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
-| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC); resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write or verify failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
+| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC), and the eMMC boot partitions zeroed; resets by itself, or asks for a power-cycle (S2 path) |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify or boot-partition clear failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
 In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
