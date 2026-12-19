@@ -35,17 +35,17 @@ BBB: flasher Linux in RAM (busybox initramfs)
 eMMC: MLO, U-Boot, kernel, rootfs
 ```
 
-You give `stage.sh` the image and a **`bbb-recovery` folder**, which holds
-two parts that don't depend on the image (the same ones flash any image):
-- `recovery/`: the recovery U-Boot (`u-boot-spl.bin` and `u-boot.img`),
+You give `stage.sh` the image and two directories that don't depend on the
+image (the same ones flash any image):
+- the recovery dir: the recovery U-Boot (`u-boot-spl.bin` and `u-boot.img`),
   which the USB station loads into RAM;
-- `flasher/`: the flasher (`zImage`, `am335x-boneblack.dtb` and
+- the flasher dir: the flasher (`zImage`, `am335x-boneblack.dtb` and
   `initramfs.cpio.zst`), which the recovery U-Boot boots to write the eMMC.
 
 Ours comes from `meta-hockey` in
 [yocto-hockey-poky](https://github.com/ruvi-d/yocto-hockey-poky):
-`bitbake bbb-recovery` builds it, independently of any image, into
-`tmp/deploy/images/beaglebone-yocto/bbb-recovery/`.
+`bitbake bbb-recovery` builds both, independently of any image, into
+`tmp/deploy/images/beaglebone-yocto/bbb-recovery/{recovery,flasher}`.
 
 The flasher is its own kernel (`linux-yocto-flasher`: linux-yocto plus
 `flasher.cfg`, which builds in what the flasher needs and pins the watchdog
@@ -137,25 +137,23 @@ sudo, since the containers write there as root.
 ## Stage an image
 
 ```sh
-./stage.sh <bbb-recovery-dir> <image>
-./stage.sh <recovery-dir> <flasher-dir> <image>   # the same, with the two parts given separately
+./stage.sh <recovery-dir> <flasher-dir> <image>
 ```
 
 For example, our Yocto build:
 
 ```sh
 D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images/beaglebone-yocto
-./stage.sh $D/bbb-recovery $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
+./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher \
+    $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
 ```
 
-or any other image, with the same `bbb-recovery` folder:
+or any other image, with the same recovery and flasher dirs:
 
 ```sh
-./stage.sh $D/bbb-recovery ~/Downloads/some-bbb-image.img.xz
+./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher ~/Downloads/some-bbb-image.img.xz
 ```
 
-- `<bbb-recovery-dir>` must hold `recovery/` and `flasher/`; it is the first
-  form whenever the first argument has both.
 - `<recovery-dir>` (`bbb-recovery/recovery`) must hold `u-boot-spl.bin` and
   `u-boot.img`, copied to `tftproot/recovery/` with `recovery.yaml`. The USB
   station mounts only this directory.
@@ -329,7 +327,7 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   `BBB_HTTP_PORT`, run `stage.sh` again: the port is in `netflash.scr`.
 - **`NETFLASH-FAIL … could not fetch or boot the flasher`.** The recovery
   U-Boot couldn't TFTP `flasher/*` (run `stage.sh` again with the
-  `bbb-recovery` folder), or `bootz` failed (see the lines before it).
+  flasher dir), or `bootz` failed (see the lines before it).
 - **`no eMMC found`.** The flasher kernel saw no `mmcblk` of type `MMC`. Look
   for `mmcblk` lines in the kernel log on the console.
 - **The board never gets a lease.** Check `docker logs bbb-flash-server` and

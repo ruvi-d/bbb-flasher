@@ -2,24 +2,20 @@
 # Stage a disk image, the recovery bootloaders and the flasher into the
 # TFTP/HTTP root served on the flashing LAN.
 #
-# Usage: ./stage.sh [-h] <bbb-recovery-dir> <image> [tftp-root]
-#        ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
+# Usage: ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
 #
-#   <bbb-recovery-dir>  the folder meta-hockey's "bitbake bbb-recovery"
-#                   deploys (.../deploy/images/beaglebone-yocto/bbb-recovery),
-#                   holding the two below as recovery/ and flasher/
 #   <recovery-dir>  the recovery U-Boot the USB station loads:
 #                     u-boot-spl.bin, u-boot.img
 #   <flasher-dir>   the flasher kernel + initramfs netflash.scr boots:
 #                     zImage, am335x-boneblack.dtb, initramfs.cpio.zst
+#                   meta-hockey's "bitbake bbb-recovery" deploys both, as
+#                   .../deploy/images/beaglebone-yocto/bbb-recovery/recovery
+#                   and .../bbb-recovery/flasher
 #   <image>         whole-disk image to write to the eMMC from sector 0:
 #                   raw (.img, .wic, ...), or compressed with zstd, gzip, xz
 #                   or bzip2, or a zip holding just that file. The format is
 #                   told by its contents, not its name. Symlinks are followed.
 #   [tftp-root]     defaults to BBB_TFTP_ROOT from bbb-flasher.conf
-#
-# The first form is used when the first argument has both recovery/ and
-# flasher/ in it.
 #
 # The board streams the image over HTTP and writes it as it arrives, so the
 # only limit is the eMMC: the raw image must fit (about 3.5 GiB on a 4 GB BBB).
@@ -57,21 +53,9 @@ FLASHER_FILES="zImage am335x-boneblack.dtb initramfs.cpio.zst"
 YOCTO_HINT="In Yocto, \"bitbake bbb-recovery\" (meta-hockey) deploys both to
 tmp/deploy/images/beaglebone-yocto/bbb-recovery/{recovery,flasher}."
 
-if [ -n "${BBB_STAGE_INNER:-}" ]; then
-	# Re-run in the container by the host side below: always four arguments.
-	REC="$1" FLASHER="$2" IMG="$3" TFTP="$4"
-elif [ $# -ge 1 ] && [ -d "$1/recovery" ] && [ -d "$1/flasher" ]; then
-	[ $# -ge 2 ] && [ $# -le 3 ] || { usage >&2; exit 1; }
-	REC="$1/recovery" FLASHER="$1/flasher" IMG="$2" TFTP="${3:-$BBB_TFTP_ROOT}"
-else
-	if [ $# -eq 2 ]; then
-		die "'$1' has no recovery/ and flasher/ in it: give the bbb-recovery dir, or
-the recovery dir and the flasher dir, before the image.
-$YOCTO_HINT"
-	fi
-	[ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
-	REC="$1" FLASHER="$2" IMG="$3" TFTP="${4:-$BBB_TFTP_ROOT}"
-fi
+[ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
+# The host side below re-runs this in the container with all four.
+REC="$1" FLASHER="$2" IMG="$3" TFTP="${4:-$BBB_TFTP_ROOT}"
 
 # --- host side: re-run this script inside the toolbox container ----------
 if [ -z "${BBB_STAGE_INNER:-}" ]; then
