@@ -70,7 +70,6 @@ bootloader on the eMMC prints plain `2026.01`.
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP and HTTP containers | **sudo** |
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
-| `prepare-image.py` | Run by `stage.sh` in the server container: converts the image to zstd (copied if it already is) and computes its CRC32 and MD5 | |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
@@ -148,12 +147,6 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
     $D/core-image-minimal-beaglebone-yocto.rootfs.wic.zst
 ```
 
-or any other image, with the same recovery and flasher dirs:
-
-```sh
-./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher ~/Downloads/some-bbb-image.img.xz
-```
-
 - `<recovery-dir>` (`bbb-recovery/recovery`) must hold `u-boot-spl.bin` and
   `u-boot.img`, copied to `tftproot/recovery/` with `recovery.yaml`. The USB
   station mounts only this directory.
@@ -162,19 +155,16 @@ or any other image, with the same recovery and flasher dirs:
   `tftproot/flasher/`.
 - `<image>` is written to the eMMC from sector 0, so it must be a
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
-  tarball. It can be raw (`.img`, `.wic`, ...), zstd, gzip, xz or bzip2, or
-  a zip holding just the image. The format is detected from the contents,
-  and symlinks are followed. qcow2, VMDK, Android sparse and lz4 images are
-  refused with the command to convert them.
+  tarball, and it must be zstd-compressed: the `.wic.zst` Yocto deploys.
+  Anything else is refused (compress a raw image with `zstd <image>`
+  first). Symlinks are followed.
 
-The board decompresses with zstd as it writes, so a zstd image (such as
-Yocto's `.wic.zst`) is copied as is, in seconds, and anything else is
-recompressed to zstd, which takes a while for a large image. The result is
-`tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image, next to
-`tftproot/flash-<crc32>.sh`, the flash script for it, which holds the raw
-size and MD5. `netflash.scr` names that flash script. The conversion,
-digests and `mkimage` run inside the server image, so the host needs no
-`u-boot-tools`, `xz` or `zstd`. The image is rebuilt if its Dockerfile
+The board decompresses with zstd as it writes, so the image is copied as
+is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
+next to `tftproot/flash-<crc32>.sh`, the flash script for it, which holds
+the raw size and MD5. `netflash.scr` names that flash script. The digests
+and `mkimage` run inside the server image, so the host needs no
+`u-boot-tools` or `zstd`. The image is rebuilt if its Dockerfile
 changed.
 
 The only limit is the eMMC: the **raw image must fit on it** (about 3.5 GiB

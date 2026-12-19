@@ -11,19 +11,17 @@
 #                   meta-hockey's "bitbake bbb-recovery" deploys both, as
 #                   .../deploy/images/beaglebone-yocto/bbb-recovery/recovery
 #                   and .../bbb-recovery/flasher
-#   <image>         whole-disk image to write to the eMMC from sector 0:
-#                   raw (.img, .wic, ...), or compressed with zstd, gzip, xz
-#                   or bzip2, or a zip holding just that file. The format is
-#                   told by its contents, not its name. Symlinks are followed.
+#   <image>         whole-disk image to write to the eMMC from sector 0,
+#                   zstd-compressed: the .wic.zst Yocto deploys. Symlinks
+#                   are followed.
 #   [tftp-root]     defaults to BBB_TFTP_ROOT from bbb-flasher.conf
 #
 # The board streams the image over HTTP and writes it as it arrives, so the
 # only limit is the eMMC: the raw image must fit (about 3.5 GiB on a 4 GB BBB).
 #
 # Produces in <tftp-root>:
-#   bbb-<crc32>.img.zst        the image as zstd (copied if it already is,
-#                              recompressed otherwise), named by the CRC32
-#                              of its raw contents
+#   bbb-<crc32>.img.zst        a copy of the image, named by the CRC32 of
+#                              its raw contents
 #   flash-<crc32>.sh           flash.sh.in filled in for this image (HTTP)
 #   netflash.scr               netflash.cmd.in filled in, mkimage'd (TFTP)
 #   netflash.cmd               the same script as text, for reference
@@ -36,7 +34,7 @@
 # previous netflash.scr names are kept, so a board that already fetched that
 # script still finds them. Older ones are removed.
 #
-# The conversion, digests and mkimage run inside the bbb-flasher-server
+# The digests and mkimage run inside the bbb-flasher-server
 # image, so the host needs only docker. No root needed.
 set -eu
 
@@ -74,6 +72,9 @@ $YOCTO_HINT"
 	done
 	[ -e "$IMG" ] || die "image '$IMG' not found"
 	[ -f "$IMG" ] || die "image '$IMG' is not a regular file"
+	[ "$(od -An -tx1 -N4 "$IMG" | tr -d ' \n')" = 28b52ffd ] ||
+		die "image '$IMG' is not zstd-compressed: give the .wic.zst Yocto deploys
+(or compress a raw image first: zstd <image>)"
 	case "$BBB_HTTP_PORT" in ''|*[!0-9]*) die "BBB_HTTP_PORT must be a number, got '$BBB_HTTP_PORT'" ;; esac
 	REC="$(cd "$REC" && pwd)"
 	FLASHER="$(cd "$FLASHER" && pwd)"
@@ -126,16 +127,36 @@ mkdir "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Image:  $NAME"
-OUT="$(python3 -I "$BBB_DIR/prepare-image.py" "$IMG" "$tmp/image.zst")" ||
-	die "Could not prepare $NAME"
+# One pass over the raw image: its size, the CRC32 that names the staged
+# files, the MD5 the board checks after writing, and whether the first
+# sector has an MBR boot signature. Decompressing it also proves the board's
+# zstd (the same CLI, the same default memory limit) can read it.
+set -o pipefail
+OUT="$(zstd -dcq -- "$IMG" | python3 -Ic '
+import hashlib, sys, zlib
+size = crc = 0
+md5 = hashlib.md5()
+mbr = b""
+while buf := sys.stdin.buffer.read(1 << 20):
+    if size < 512:
+        mbr = (mbr + buf)[:512]
+    size += len(buf)
+    crc = zlib.crc32(buf, crc)
+    md5.update(buf)
+print(size, "%08x" % crc, md5.hexdigest(), int(mbr[510:512] == b"\x55\xaa"))
+')" || die "Could not decompress $NAME: truncated or corrupt?"
+set +o pipefail
 set -- $OUT
-SIZE=$1 CRC=$2 MD5=$3 ZSIZE=$4 FORMAT=$5 HOW=$6
+SIZE=$1 CRC=$2 MD5=$3 MBR=$4
+ZSIZE="$(stat -c %s "$IMG")"
 FILE="bbb-$CRC.img.zst"
 SCRIPT="flash-$CRC.sh"
 
 # The flasher holds the image's first MiB (the boot area) back until the
 # rest is verified, so a whole-disk image is bigger than that.
 [ "$SIZE" -gt 1048576 ] || die "raw image is only $SIZE bytes: not a whole-disk image"
+[ "$MBR" = 1 ] ||
+	echo "WARNING: no MBR boot signature in the first sector; is this a whole-disk image?" >&2
 
 if [ "$SIZE" -gt $((3584 * 1024 * 1024)) ]; then
 	echo "WARNING: raw image is $((SIZE / 1024 / 1024)) MiB, more than a 4 GB BBB eMMC holds" >&2
@@ -182,6 +203,7 @@ fi
 # Everything is staged in $tmp (same filesystem) and renamed into place, so
 # dnsmasq, the HTTP server and the USB station never serve a half-copied file.
 mkdir "$tmp/recovery" "$tmp/flasher"
+cp "$IMG" "$tmp/image.zst"
 cp "$REC/u-boot-spl.bin" "$REC/u-boot.img" "$BBB_DIR/recovery.yaml" "$tmp/recovery/"
 for f in $FLASHER_FILES; do cp "$FLASHER/$f" "$tmp/flasher/"; done
 chmod 0644 "$tmp/image.zst" "$tmp/$SCRIPT" "$tmp/netflash.scr" "$tmp/netflash.cmd" \
@@ -223,7 +245,7 @@ if [ -d "$TFTP/recovery/flasher" ]; then
 	fi
 fi
 
-echo "Format: $FORMAT, $HOW (zstd, $((ZSIZE / 1024 / 1024)) MiB)"
+echo "Zstd:   $((ZSIZE / 1024 / 1024)) MiB"
 echo "Built:  $STAMP"
 echo "Raw:    $SIZE bytes"
 echo "CRC32:  $CRC"
