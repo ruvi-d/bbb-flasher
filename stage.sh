@@ -152,8 +152,7 @@ ZSIZE="$(stat -c %s "$IMG")"
 FILE="bbb-$CRC.img.zst"
 SCRIPT="flash-$CRC.sh"
 
-# The flasher holds the image's first MiB (the boot area) back until the
-# rest is verified, so a whole-disk image is bigger than that.
+# A whole-disk image is bigger than its boot area (the first MiB).
 [ "$SIZE" -gt 1048576 ] || die "raw image is only $SIZE bytes: not a whole-disk image"
 [ "$MBR" = 1 ] ||
 	echo "WARNING: no MBR boot signature in the first sector; is this a whole-disk image?" >&2

@@ -27,9 +27,8 @@ BBB: recovery U-Boot in RAM
           ▼
 BBB: flasher Linux in RAM (busybox initramfs)
           │ 4. wget flash-<crc32>.sh → run it
-          │ 5. clear the eMMC boot area
-          │    wget bbb-<crc32>.img.zst | zstd -d → first MiB to RAM, rest to eMMC
-          │    read back → md5 → write the first MiB (boot area) last
+          │ 5. wget bbb-<crc32>.img.zst | zstd -d → eMMC
+          │    read back → md5   (any failure: clear the eMMC boot area)
           │ 6. NETFLASH-OK → report → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
@@ -189,14 +188,13 @@ board that enters recovery runs it. The flasher's busybox is minimal: no
 and `seek`. It halts on any failure and must never return or reboot after a
 partial write.
 
-Keep the write order: the script zeroes the eMMC's first MiB (the MBR and
-the four raw-boot slots the AM335x ROM checks, at 0, 128, 256 and 384 KiB)
-before writing anything else, keeps the image's first MiB in RAM, writes
-the rest from 1 MiB, verifies the whole image (the first MiB from RAM, the
-rest read back from the eMMC), and only then writes the first MiB. Until
-that last step the eMMC doesn't boot, so whatever interrupts a flash (a
-failure, power loss, a watchdog reset) leaves the board falling through to
-USB boot instead of booting a half-written image.
+The script streams the image straight to the eMMC from offset 0, then reads
+it back and checks its MD5. If the write or the verify fails, it zeroes the
+eMMC's first MiB (the MBR and the four raw-boot slots the AM335x ROM checks,
+at 0, 128, 256 and 384 KiB), so the board falls through to USB boot instead
+of booting a bad image. A flash cut short by power loss or a reset gets no
+such cleanup: the eMMC may hold a half-written image that boots, so recover
+that board with S2 + USB.
 
 ## Flash boards
 
@@ -222,8 +220,8 @@ Then put the board into USB boot mode in one of two ways.
 3. The station logs `RECOVERED` within about 10 s. The recovery U-Boot then
    fetches the flasher over TFTP (about 12 MiB at about 3 MiB/s) and boots
    it, and the flasher streams, writes and verifies the image. Measured on a
-   4 GB BBB: about 30 s from `RECOVERED` to `NETFLASH-OK` for our 75 MiB
-   core-image-minimal (24 MiB as zstd), and about 2.5 minutes for a 675 MiB
+   4 GB BBB: about 30 s from `RECOVERED` to `NETFLASH-OK` for a 75 MiB
+   image (24 MiB as zstd), and about 2.5 minutes for a 675 MiB
    image that didn't compress (624 MiB as zstd, written in 119 s, verified
    in 27 s). The flash script prints progress every 15 s.
 4. At `NETFLASH-OK`, with all four USR LEDs on, **unplug and replug USB** to
@@ -262,9 +260,8 @@ feeding it for as long as it runs (`meta-hockey`'s `flasher.cfg` pins
 `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` with no open timeout, and
 `CONFIG_PANIC_TIMEOUT=0`), so the board stays halted until you power-cycle
 it. If the kernel itself dies (a panic), the watchdog does reset the board
-after 60 s; by then the eMMC boot area is clear unless the image was
-already verified, so the board falls through to USB boot rather than
-booting a half-written image.
+after 60 s, and the eMMC may hold a half-written image: recover the
+board with S2 + USB.
 
 A board with a truly blank eMMC behaves like the no-button case: just plug
 it in.
@@ -275,11 +272,9 @@ it in.
 |---|---|
 | USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
-| USR0 on, `netflash: clearing the eMMC boot area` | from here until the boot area is written last, the eMMC doesn't boot |
 | USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
-| USR0 on, `netflash: verified, writing the boot area` | the image is verified; its first MiB goes in last |
 | USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC); resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If anything was written, the eMMC boot area is clear (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write or verify failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
 In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
@@ -327,13 +322,3 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   firewall rules and IP. If the host rebooted since `start` (the record in
   `/run` is gone), name the NIC: `sudo ./setup.sh stop <iface>`. The
   station's network namespace disappears with its container.
-
-## Security
-
-Our Yocto image allows **root SSH with an empty password**, and dnsmasq
-answers every DHCP client on the flashing NIC. Whoever controls DHCP, TFTP
-or HTTP on that LAN controls what gets written to a board in recovery: the
-flasher runs whatever flash script it is served, as root. The HTTP server
-listens only on the flashing NIC's address and serves only `tftproot/`. Keep the
-flashing LAN physically separate from every other network. `setup.sh`
-refuses to run on the NIC that carries the host's default route.

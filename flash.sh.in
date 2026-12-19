@@ -10,13 +10,13 @@
 # Only busybox (a minimal config: no blockdev, devmem, "head -c" or dd
 # iflag/conv) and zstd are available.
 #
-# A board must never boot a half-written eMMC, so the eMMC's boot area (its
+# The image is streamed straight to the eMMC from offset 0, then read back
+# and verified. If the write or the verify fails, the eMMC's boot area (its
 # first MiB: the MBR and the four raw-boot slots the ROM checks, at 0, 128,
-# 256 and 384 KiB) is zeroed before anything else is written, and the
-# image's own first MiB is held in RAM and written only after the rest has
-# been read back and verified. Until then the ROM finds nothing to boot on
-# the eMMC and falls through to USB, whatever stops the flash (a failure,
-# power loss, a reset), so the USB station picks the board up again.
+# 256 and 384 KiB) is zeroed, so the ROM finds nothing to boot there and
+# falls through to USB. A flash cut short by power loss or a reset gets no
+# such cleanup and may leave a half-written image that boots: use S2 + USB
+# to recover such a board.
 #
 # On ANY failure it halts with NETFLASH-FAIL and never returns or reboots.
 # Power-cycle into recovery to retry. Every outcome is POSTed to the host's
@@ -32,8 +32,6 @@ SIZE_H='@SIZE_H@'
 
 BASE="$BBBFLASH_BASE"
 MIB=1048576
-# The image's first MiB, held back until the rest is verified.
-HEAD=/tmp/head
 
 uptime_s() { cut -d. -f1 /proc/uptime; }
 T0="$(uptime_s)"
@@ -92,30 +90,15 @@ find_emmc() {
 	return 1
 }
 
-# Copies exactly $1 bytes from stdin (a pipe) to file $2. A read from a pipe
-# may return less than asked, and this dd has no iflag=fullblock, so each dd
-# reads once, at most what is still missing, until all of it has arrived.
-# Fails if the input ends first.
-read_exact() {
-	: > "$2"
-	got=0
-	while [ "$got" -lt "$1" ]; do
-		dd bs=$(($1 - got)) count=1 2>/dev/null >> "$2"
-		n="$(stat -c %s "$2")"
-		[ "$n" -gt "$got" ] || return 1
-		got=$n
-	done
-}
-
-# Prints bytes [$1 MiB, SIZE) of the eMMC. No "head -c" or dd count_bytes
+# Prints the first SIZE bytes of the eMMC. No "head -c" or dd count_bytes
 # here: whole MiBs, then whole sectors, then single bytes.
-emmc_from() {
+emmc_image() {
 	full=$((SIZE / MIB))
 	rest=$((SIZE % MIB))
 	secs=$((rest / 512))
 	bytes=$((rest % 512))
 	{
-		dd if="/dev/$EMMC" bs=$MIB skip="$1" count=$((full - $1))
+		dd if="/dev/$EMMC" bs=$MIB count=$full
 		if [ $secs -gt 0 ]; then
 			dd if="/dev/$EMMC" bs=512 skip=$((full * 2048)) count=$secs
 		fi
@@ -126,6 +109,11 @@ emmc_from() {
 }
 
 md5() { md5sum | cut -d' ' -f1; }
+
+# Zeroes the eMMC's boot area so the ROM doesn't boot a bad image.
+clear_boot() {
+	dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null && sync
+}
 
 # Read back from the eMMC itself, not the page cache: sync makes the cached
 # pages clean, so drop_caches can evict them.
@@ -148,16 +136,9 @@ if [ "$SIZE" -gt "$EMMC_BYTES" ]; then
 	fail "image is $((SIZE / MIB)) MiB, the eMMC only $EMMC_MIB MiB; nothing was written"
 fi
 
-# From here on the eMMC doesn't boot until the new image is verified.
-echo "netflash: clearing the eMMC boot area"
-dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null ||
-	fail "could not clear the eMMC boot area; nothing else was written"
-sync
-
-# Stream: HTTP -> zstd -> first MiB to RAM, the rest to the eMMC from 1 MiB,
-# with no other copy in RAM. pipefail makes a failed or truncated download
-# fail the write (zstd also rejects a truncated stream). The read-back below
-# catches anything that slips past.
+# Stream: HTTP -> zstd -> the eMMC from 0, with no copy in RAM. pipefail
+# makes a failed or truncated download fail the write (zstd also rejects a
+# truncated stream). The read-back below catches anything that slips past.
 echo "netflash: writing $FILE ($SIZE_H raw) to /dev/$EMMC, do not power off"
 # Progress from the eMMC's sectors-written counter (it lags behind the page
 # cache, and includes anything written since boot).
@@ -169,10 +150,10 @@ echo "netflash: writing $FILE ($SIZE_H raw) to /dev/$EMMC, do not power off"
 ) &
 PROGRESS=$!
 set -o pipefail
-if ! wget -q -O - "$BASE/$FILE" | zstd -dcq |
-	{ read_exact $MIB "$HEAD" && dd of="/dev/$EMMC" bs=$MIB seek=1 2>/tmp/dd.err; }; then
+if ! wget -q -O - "$BASE/$FILE" | zstd -dcq | dd of="/dev/$EMMC" bs=$MIB 2>/tmp/dd.err; then
 	err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
-	fail "download or write failed${err:+ ($err)}; the eMMC is partly written, its boot area is clear"
+	clear_boot
+	fail "download or write failed${err:+ ($err)}; the eMMC is partly written, its boot area is cleared"
 fi
 set +o pipefail
 flush
@@ -180,22 +161,10 @@ kill "$PROGRESS" 2>/dev/null
 PROGRESS=""
 echo "netflash: $SIZE_H written in $(($(uptime_s) - T0)) s, verifying"
 
-# The image is the first MiB, still in RAM, followed by the rest as read
-# back from the eMMC.
-GOT="$({ cat "$HEAD"; emmc_from 1; } | md5)"
+GOT="$(emmc_image | md5)"
 if [ "$GOT" != "$MD5" ]; then
-	fail "verify failed: md5 $GOT, expected $MD5 (the eMMC holds a bad image, its boot area is clear)"
-fi
-
-# Only now make it bootable.
-echo "netflash: verified, writing the boot area"
-dd if="$HEAD" of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null ||
-	fail "could not write the eMMC boot area (the eMMC does not boot)"
-flush
-if [ "$(dd if="/dev/$EMMC" bs=$MIB count=1 2>/dev/null | md5)" != "$(md5 < "$HEAD")" ]; then
-	dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null
-	sync
-	fail "the boot area read back wrong, cleared it again (the eMMC does not boot)"
+	clear_boot
+	fail "verify failed: md5 $GOT, expected $MD5 (the eMMC holds a bad image, its boot area is cleared)"
 fi
 
 led heartbeat 1; led mmc0 1; led usr2 1; led usr3 1
