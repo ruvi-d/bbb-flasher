@@ -45,8 +45,8 @@ services:
       - ../run/logs:/logs
 
   # snagrecover USB first stage. Started/stopped by "sudo ./setup.sh" with
-  # dhcp-tftp. Privileged with host networking: it creates its own network
-  # namespace and moves the board's ROM/SPL USB-Ethernet gadget into it. It
+  # dhcp-tftp. Privileged with host networking: it creates a network namespace
+  # for each board and moves the board's ROM/SPL USB-Ethernet gadget into it. It
   # exits if stage.sh hasn't run, which setup.sh checks. Same no-restart policy.
   usb-station:
     build:

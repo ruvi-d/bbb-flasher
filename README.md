@@ -2,7 +2,7 @@
 
 Flashes a disk image onto the eMMC of BeagleBone Black boards over USB and
 Ethernet, with no SD card. You stage an image on a Linux host once, then plug in
-boards one after the other. Each takes about 2 minutes.
+boards, several at once if you like.
 
 > [!WARNING]
 > Use a dedicated NIC and switch with nothing but BeagleBones on them. The host
@@ -38,8 +38,8 @@ docker logs -f bbb-flasher-usb-station
 after a second. The station logs `RECOVERED` within about 10 s.
 
 **4. Wait for all four USR LEDs to stay on**, about 2 minutes. Then unplug the
-USB and plug it back in, without S2, to boot the new image. For the next board,
-go back to step 3.
+USB and plug it back in, without S2, to boot the new image. You don't have to wait
+for one board to finish before starting the next.
 
 If USR0 blinks instead, the flash failed: `./setup.sh status` shows why.
 
@@ -59,7 +59,7 @@ sudo ./setup.sh stop
 - A dedicated NIC and switch for the flashing network.
 - Internet access the first time, to build the containers.
 - For each board, an Ethernet cable to the switch and a mini-USB cable to the
-  host. The USB also powers the board.
+  host. The USB also powers the board, so use a powered hub for several boards.
 - Optional: a 3.3 V USB-serial cable on J1 (115200 8N1), to watch the console.
 
 ## Stage an image
@@ -89,13 +89,15 @@ The image must:
   ```
 
 To switch images, run `stage.sh` again. `setup.sh` needs no restart. It's best to
-do this between boards: one that is still starting up may fail and need another
-try.
+do this when no board is flashing: one that is still starting up may fail and need
+another try.
 
 ## Flash boards
 
-**Only one board may be in USB boot mode at a time.** Once the station logs
-`RECOVERED`, that board carries on over Ethernet and you can connect the next one.
+You can connect any number of boards at once, in any order. They all get the image
+that is staged. The station's log names each board by the USB port it is on, such as
+`7-1.4.4`. After `RECOVERED`, a board carries on over Ethernet, but leave its USB
+connected: it is the board's power.
 
 ### With the S2 button
 

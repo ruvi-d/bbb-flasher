@@ -35,11 +35,10 @@ The image is streamed, so its size isn't limited by the board's RAM.
 AM335x ROM supports Ethernet boot too, but the BBB's SYSBOOT strapping doesn't select it
 without board rework.
 
-**Ethernet for the rest**, because it frees the USB station early. snagrecover handles
-only one board at a time, but it needs each one for only about 10 s. The rest takes
-about 2 minutes, and over Ethernet several boards can do it at once. If the image went
-over USB too, for example by exposing the eMMC to the host with U-Boot's `ums` command,
-the boards would have to take turns, or the station would have to tell them apart.
+**Ethernet for the rest**, because each board then pulls what it needs by itself, from
+ordinary servers that handle many boards at once. USB is needed for only about 10 s per
+board. If the image went over USB too, for example by exposing the eMMC to the host with
+U-Boot's `ums` command, the host would have to find and write each board's disk.
 
 The cost is a dedicated NIC and switch, and DHCP, TFTP and HTTP servers on the host.
 
@@ -48,6 +47,26 @@ The cost is a dedicated NIC and switch, and DHCP, TFTP and HTTP servers on the h
 can run the image's own ARM programs.
 
 ## The parts
+
+### The USB station
+
+snagrecover has fixed IPs and ports, so one run can serve only one board. The station
+(`containers/usb-station/station.sh`) gives each board a network namespace and a
+snagrecover run of its own, so that any number can start at once.
+
+It tells boards apart by USB port, such as `7-1.4.4`. The ROM and the SPL each show up as
+a new USB network interface, with a name that can change, but on the same port. The
+station starts a run when a ROM appears on a port, moves both interfaces into that run's
+namespace (`bbb-7-1.4.4`), and deletes the namespace when the run is over. If a board is
+reset or swapped during a run, the station starts over with a new one.
+
+The boards still share the host's USB. Linux handles the ports of a hub one after the
+other, and waits about 20 s, several times over, for a device that is connected but
+doesn't answer. Meanwhile it doesn't notice other boards, and an SPL that isn't noticed
+within seconds gives up. U-Boot is such a device if it connects its USB network gadget
+without using it, which it does by default on the BBB. The recovery U-Boot is patched
+not to. The U-Boot on the eMMC usually isn't, so a board that boots from its eMMC can
+still make others fail.
 
 ### The recovery U-Boot
 
@@ -59,6 +78,10 @@ It must be built **without SPL Ethernet** (`# CONFIG_SPL_ETH is not set` in
 instead of U-Boot, and halts. On the serial console its banners read
 `U-Boot SPL 2026.01-recovery` and `U-Boot 2026.01-recovery`; the production
 bootloader prints plain `2026.01`.
+
+It must also **stay off USB once the SPL has loaded it**, or it blocks the other boards
+(see [The USB station](#the-usb-station)). `meta-hockey` patches
+`arch_misc_init()` so that only the SPL sets up the USB network gadget.
 
 ### The flasher
 

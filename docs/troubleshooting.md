@@ -7,20 +7,32 @@ detail.
 ## The USB station
 
 Its log is `docker logs bbb-flasher-usb-station`, also in `run/logs/usb-station.log`.
-snagrecover's own log is `run/logs/snagrecover.log`.
+snagrecover's own log is `run/logs/snagrecover.log`, written when each run ends. Both
+name the board's USB port, such as `7-1.4.4`; `lsusb -t` shows where that is.
 
 - **No `ROM gadget appeared` line.** The board isn't in USB boot mode: S2 wasn't
   held at power-on, or the eMMC still boots. Look at the serial console, and check
   `lsusb` for `0451:6141`.
-- **`WARNING: 2 boards in USB boot mode at once`.** The boards share snagrecover's
-  fixed IPs, so neither recovers reliably. Unplug all but one, and plug in each of
-  the others after the previous one's `RECOVERED`.
-- **`FAILED: SPL delivered, but it never asked for U-Boot over USB`.** The recovery
-  SPL tried to boot over the RJ45 port instead of USB. It got `netflash.scr` from
-  dnsmasq and halted with `Error: -22 … Unsupported Boot Device`. Build the recovery
-  U-Boot [without SPL Ethernet](how-it-works.md#the-recovery-u-boot).
-- **`ERROR: gadget poller exited`.** It restarts the poller by itself. If the message
-  repeats, read the lines just before it.
+- **`WARNING: board is already in SPL`.** The station was started while the board was
+  half-way through recovery, and can only start from the ROM. Power-cycle the board
+  with S2.
+- **`the board's ROM never asked for the SPL, trying again`.** The board is in USB boot
+  mode but sent no request for 30 s. If the message repeats, power-cycle the board with
+  S2, and try another cable or port.
+- **Boards reset or drop off when several are connected.** The USB powers them: use a
+  powered hub.
+- **`FAILED: SPL delivered, but it never asked for U-Boot over USB`.** Retry with S2.
+  - If it happens only with several boards, another board blocked the USB hub: look for
+    `device descriptor read/64, error -110` in `journalctl -k`. Don't boot finished
+    boards while others are in recovery. If the errors are on the port of a board that
+    was just `RECOVERED`, the recovery U-Boot is too old: rebuild it with
+    `bitbake bbb-recovery` and run `stage.sh` again.
+  - If it always happens, the recovery SPL tried to boot over the RJ45 port instead of
+    USB. It got `netflash.scr` from dnsmasq and halted with `Error: -22 … Unsupported
+    Boot Device`. Build the recovery U-Boot
+    [without SPL Ethernet](how-it-works.md#the-recovery-u-boot).
+- **`ERROR: could not set up network namespace`.** The station keeps trying. If the
+  message repeats, read the lines just before it in `docker logs`.
 
 ## The board
 

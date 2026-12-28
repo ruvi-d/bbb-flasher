@@ -12,9 +12,8 @@
 # stage.sh can be run again at any time, without a restart here.
 #
 # While started, the USB station loads the recovery U-Boot into any board that
-# shows up in USB boot mode. ONLY ONE BOARD AT A TIME: see "Flash boards" in
-# README.md. Its logs are usb-station.log and snagrecover.log in
-# run/logs/.
+# shows up in USB boot mode, any number at once: see "Flash boards" in
+# README.md. Its logs are usb-station.log and snagrecover.log in run/logs/.
 #
 # <iface> is the NIC of the dedicated flashing LAN (see "ip -br link"); it is
 # required, there is no default. stop/restart/status use the interface the
@@ -234,7 +233,7 @@ start() {
   compose up -d
   check_containers
 
-  echo "Done. Connect ONE board in USB boot mode at a time. Follow the logs with:"
+  echo "Done. Connect boards in USB boot mode, any number at once. Follow the logs with:"
   echo "  docker logs -f bbb-flasher-usb-station   (USB recovery)"
   echo "  docker logs -f bbb-flasher-dhcp-tftp     (DHCP/TFTP)"
   echo "  docker logs -f bbb-flasher-http          (flasher downloads and results)"
