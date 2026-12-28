@@ -30,7 +30,7 @@ builds the containers, which takes a while.
 ```sh
 ip -br link                     # find the NIC, for example enp9s0u1u4u4
 sudo ./setup.sh start <iface>
-docker logs -f bbb-flash-usb-station
+docker logs -f bbb-flasher-usb-station
 ```
 
 **3. Flash a board.** Connect its Ethernet to the flashing switch. Hold **S2**
@@ -147,10 +147,10 @@ For anything else, see [Troubleshooting](docs/troubleshooting.md).
 ## Check on it
 
 ```sh
-./setup.sh status                      # network, containers, last ten results
-docker logs -f bbb-flash-usb-station   # boards recovered over USB
-docker logs -f bbb-flash-dhcp-tftp     # DHCP and TFTP
-docker logs -f bbb-flash-http          # downloads and results
+./setup.sh status                        # network, containers, last ten results
+docker logs -f bbb-flasher-usb-station   # boards recovered over USB
+docker logs -f bbb-flasher-dhcp-tftp     # DHCP and TFTP
+docker logs -f bbb-flasher-http          # downloads and results
 ```
 
 `run/logs/flash-reports.log` gets a line for each result, with the board's MAC

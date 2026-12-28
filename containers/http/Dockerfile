@@ -1,6 +1,6 @@
 # HTTP server for the flashing LAN: the flasher streams images from it and
 # posts its results to it. httpd.py needs only the Python standard library.
-FROM alpine:3.20
+FROM alpine:3.25
 
 RUN apk add --no-cache python3
 

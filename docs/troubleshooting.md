@@ -6,7 +6,7 @@ detail.
 
 ## The USB station
 
-Its log is `docker logs bbb-flash-usb-station`, also in `run/logs/usb-station.log`.
+Its log is `docker logs bbb-flasher-usb-station`, also in `run/logs/usb-station.log`.
 snagrecover's own log is `run/logs/snagrecover.log`.
 
 - **No `ROM gadget appeared` line.** The board isn't in USB boot mode: S2 wasn't
@@ -25,7 +25,7 @@ snagrecover's own log is `run/logs/snagrecover.log`.
 ## The board
 
 - **`BOOTP broadcast n` repeats, or the board never gets a lease.** Check the
-  Ethernet cable and `docker logs bbb-flash-dhcp-tftp`. In `./setup.sh status`, the
+  Ethernet cable and `docker logs bbb-flasher-dhcp-tftp`. In `./setup.sh status`, the
   NIC must have 192.168.77.1. The firewall rules must be present:
   `sudo iptables -S INPUT | grep <iface>`. The board keeps retrying, and continues
   once DHCP is back.
@@ -33,7 +33,7 @@ snagrecover's own log is `run/logs/snagrecover.log`.
   couldn't download `flasher/*`, or `bootz` failed: see the lines before it. Run
   `stage.sh` again with the flasher directory.
 - **`netflash: fetching http://… failed, retrying`, then `NETFLASH-FAIL`.** The
-  flasher booted but can't get its flash script. Check that `bbb-flash-http` runs,
+  flasher booted but can't get its flash script. Check that `bbb-flasher-http` runs,
   and that the firewall rule for TCP 8080 is present. If you changed
   `BBB_HTTP_PORT`, run `stage.sh` again and then `sudo ./setup.sh restart`. This
   also happens if you ran `stage.sh` while the board was starting up: retry it.

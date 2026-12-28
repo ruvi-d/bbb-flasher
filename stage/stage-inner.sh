@@ -1,5 +1,5 @@
 #!/bin/sh
-# The half of stage.sh that runs in the bbb-flasher-dhcp-tftp image, which has
+# The half of stage.sh that runs in the bbb-flasher-stage image, which has
 # zstd, python3 and mkimage. Not for running by hand: stage.sh checks the
 # inputs, and mounts them read-only at
 #   /recovery/, /flasher/    the files to stage from those directories, no others
@@ -150,22 +150,15 @@ publish() {
   cd "$TFTP"
 }
 
-# Drops the files of earlier runs, including those of older versions of the
-# flasher: gzip images, and recovery/flasher/, inside the directory the USB
-# station mounts.
+# Drops the files of earlier runs.
 remove_old_files() {
-  for f in "$TFTP"/bbb-*.img.zst "$TFTP"/bbb-*.bmap "$TFTP"/flash-*.sh "$TFTP"/post-*.sh \
-    "$TFTP"/bbb-*.img.gz "$TFTP"/bbb*.wic.gz; do
+  for f in "$TFTP"/bbb-*.img.zst "$TFTP"/bbb-*.bmap "$TFTP"/flash-*.sh "$TFTP"/post-*.sh; do
     [ -e "$f" ] || continue
     n="$(basename "$f")"
     case "$n" in "$IMAGE_FILE"|"$BMAP_FILE"|"$FLASH_SCRIPT"|"$POST_FILE") continue ;; esac
     rm -f "$f"
     echo "Removed old $n"
   done
-  if [ -d "$TFTP/recovery/flasher" ]; then
-    rm -rf "$TFTP/recovery/flasher"
-    echo "Removed old recovery/flasher/ (the flasher is in flasher/ now)"
-  fi
 }
 
 print_summary() {

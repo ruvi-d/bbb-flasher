@@ -139,7 +139,7 @@ render_conf() {
       -e "s/@DHCP_START@/${BBB_DHCP_START}/g" \
       -e "s/@DHCP_END@/${BBB_DHCP_END}/g" \
       -e "s/@NETMASK@/${netmask}/g" \
-      "$BBB_DIR/containers/dhcp-tftp/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
+      "$BBB_DIR/containers/dhcp-tftp/dnsmasq.conf.in" > "$STATE_DIR/dnsmasq.conf"
 }
 
 # Hand runtime files back to the invoking user. dnsmasq runs as root in its
@@ -235,9 +235,9 @@ start() {
   check_containers
 
   echo "Done. Connect ONE board in USB boot mode at a time. Follow the logs with:"
-  echo "  docker logs -f bbb-flash-usb-station   (USB recovery)"
-  echo "  docker logs -f bbb-flash-dhcp-tftp     (DHCP/TFTP)"
-  echo "  docker logs -f bbb-flash-http          (flasher downloads and results)"
+  echo "  docker logs -f bbb-flasher-usb-station   (USB recovery)"
+  echo "  docker logs -f bbb-flasher-dhcp-tftp     (DHCP/TFTP)"
+  echo "  docker logs -f bbb-flasher-http          (flasher downloads and results)"
 }
 
 stop() {
@@ -286,7 +286,7 @@ status() {
     echo "(not started: no $STATE_FILE)"
   fi
   echo "== containers"
-  docker ps -a --filter name=bbb-flash- --format '{{.Names}}\t{{.Status}}' || true
+  docker ps -a --filter name=bbb-flasher- --format '{{.Names}}\t{{.Status}}' || true
   echo "== DHCP leases (expiry mac ip host)"
   cat "$STATE_DIR/dnsmasq.leases" 2>/dev/null | awk '{print $1, $2, $3, $4}' || true
   echo "== TFTP/HTTP root $BBB_TFTP_ROOT (HTTP on ${BBB_HOST_IP}:$(recorded_http_port))"

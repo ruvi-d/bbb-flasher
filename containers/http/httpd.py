@@ -7,7 +7,7 @@ GET  /<file>   files under <root> (the TFTP root): flash-<crc>.sh and the
                bbb-<crc>.img.zst it streams. No directory listings.
 POST /report   one form-encoded result from a board (result, mac, image,
                crc, seconds, emmc, msg), appended to <report-log> as one line
-               and printed to stdout (docker logs bbb-flash-http).
+               and printed to stdout (docker logs bbb-flasher-http).
 
 Listens on BBB_HOST_IP:BBB_HTTP_PORT only, so it is reachable from the
 flashing LAN and not from the host's other networks. If the address isn't

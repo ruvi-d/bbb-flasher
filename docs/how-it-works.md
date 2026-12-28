@@ -1,8 +1,6 @@
 # How it works
 
-The AM335x ROM supports Ethernet boot, but the BBB's SYSBOOT strapping doesn't
-select it without board rework. So the first stage goes over USB, and the rest over
-Ethernet:
+A board starts over USB and is flashed over Ethernet:
 
 ```
 Host PC
@@ -30,6 +28,24 @@ NETFLASH-OK: reset into the new image, or wait for a power-cycle
 ```
 
 The image is streamed, so its size isn't limited by the board's RAM.
+
+## Why USB, then Ethernet
+
+**USB for the first stage**, because it needs no SD card and no change to the board. The
+AM335x ROM supports Ethernet boot too, but the BBB's SYSBOOT strapping doesn't select it
+without board rework.
+
+**Ethernet for the rest**, because it frees the USB station early. snagrecover handles
+only one board at a time, but it needs each one for only about 10 s. The rest takes
+about 2 minutes, and over Ethernet several boards can do it at once. If the image went
+over USB too, for example by exposing the eMMC to the host with U-Boot's `ums` command,
+the boards would have to take turns, or the station would have to tell them apart.
+
+The cost is a dedicated NIC and switch, and DHCP, TFTP and HTTP servers on the host.
+
+**Linux on the board**, and not only U-Boot, because it has the tools for the job:
+`bmaptool`, TRIM, access to the eMMC's boot partitions, and post-install scripts that
+can run the image's own ARM programs.
 
 ## The parts
 
@@ -66,7 +82,7 @@ NIC that carries the default route. Then it:
   alone;
 - accepts UDP 67 and 69, TCP 8080 and established traffic on that NIC, ahead of ufw,
   and moves the NIC to firewalld's `trusted` zone if firewalld runs;
-- renders `containers/dhcp-tftp/dnsmasq.conf.template` into `run/state/dnsmasq.conf`;
+- renders `containers/dhcp-tftp/dnsmasq.conf.in` into `run/state/dnsmasq.conf`;
 - starts the three containers with host networking.
 
 Nothing is routed or NATed, and boards get no default route and no DNS. Nothing
@@ -83,8 +99,8 @@ only, since sudo drops them for `setup.sh`. So to serve another directory than
 
 ## Staging
 
-`stage.sh` does its work in the `dhcp-tftp` container image, so the host needs no
-`zstd` or `u-boot-tools`. It fills `run/tftproot/`, which is served over both TFTP and
+`stage.sh` does its work in a container of its own (`stage/Dockerfile`), so the host
+needs no `zstd` or `u-boot-tools`. It fills `run/tftproot/`, which is served over both TFTP and
 HTTP:
 
 | File | What it is |

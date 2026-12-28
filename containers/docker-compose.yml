@@ -9,7 +9,7 @@ services:
   dhcp-tftp:
     build: dhcp-tftp
     image: bbb-flasher-dhcp-tftp
-    container_name: bbb-flash-dhcp-tftp
+    container_name: bbb-flasher-dhcp-tftp
     network_mode: host
     cap_add:
       - NET_ADMIN
@@ -30,7 +30,7 @@ services:
   http:
     build: http
     image: bbb-flasher-http
-    container_name: bbb-flash-http
+    container_name: bbb-flasher-http
     network_mode: host
     # Python as PID 1 would ignore SIGTERM, and take 10 s to stop.
     init: true
@@ -54,7 +54,7 @@ services:
       args:
         SNAGBOOT_VERSION: ${SNAGBOOT_VERSION:?set in bbb-flasher.conf}
     image: bbb-flasher-usb-station
-    container_name: bbb-flash-usb-station
+    container_name: bbb-flasher-usb-station
     network_mode: host
     privileged: true
     init: true
