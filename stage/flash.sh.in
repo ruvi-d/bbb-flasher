@@ -33,7 +33,7 @@
 #
 # On ANY failure it halts with NETFLASH-FAIL and never returns or reboots.
 # Power-cycle into recovery to retry. Every outcome is POSTed to the host's
-# /report, which appends it to logs/flash-reports.log.
+# /report, which appends it to run/logs/flash-reports.log.
 
 IMAGE='@IMAGE@'
 STAMP='@STAMP@'

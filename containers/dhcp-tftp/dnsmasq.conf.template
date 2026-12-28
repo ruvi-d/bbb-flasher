@@ -1,5 +1,5 @@
 # dnsmasq config for the BBB flashing LAN: DHCP + TFTP only.
-# setup.sh renders this into state/dnsmasq.conf (@...@ substituted from
+# setup.sh renders this into run/state/dnsmasq.conf (@...@ substituted from
 # bbb-flasher.conf); edit this template, not the rendered file.
 
 # No DNS: avoids clashing with systemd-resolved / the host resolver.

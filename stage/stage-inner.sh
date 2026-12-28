@@ -5,7 +5,7 @@
 #   /recovery/, /flasher/    the files to stage from those directories, no others
 #   /image, /image.bmap      the zstd-compressed image and its bmap
 #   /post-install            the post-install script, if there is one
-#   /work                    this repo
+#   /work                    this directory, stage/
 # and the TFTP root, which this fills, at /tftp. See stage.sh for what it
 # produces there. From the environment: BBB_IMAGE_NAME, BBB_POST_NAME (names to
 # display, safe to use unquoted) and BBB_HTTP_PORT.

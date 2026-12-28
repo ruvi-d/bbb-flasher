@@ -13,14 +13,14 @@ doesn't select it without board rework, so the first stage goes over USB:
 ```
 Host PC
  ├─ dhcp-tftp container (dnsmasq): DHCP + TFTP on the flashing NIC
- │     tftproot/netflash.scr          U-Boot script made by stage.sh
- │     tftproot/flasher/              flasher kernel, DTB and initramfs
+ │     run/tftproot/netflash.scr               U-Boot script made by stage.sh
+ │     run/tftproot/flasher/                   flasher kernel, DTB and initramfs
  ├─ http container (httpd.py): HTTP on the flashing NIC's address
- │     tftproot/flash-<crc32>.sh      flash script made by stage.sh
- │     tftproot/bbb-<crc32>.img.zst   the image, named by its CRC
- │     tftproot/bbb-<crc32>-<crc32>.bmap  the image's bmap
- │     tftproot/post-<crc32>-<crc32>.sh  the post-install script, if any
- │     POST /report → logs/flash-reports.log
+ │     run/tftproot/flash-<crc32>.sh           flash script made by stage.sh
+ │     run/tftproot/bbb-<crc32>.img.zst        the image, named by its CRC
+ │     run/tftproot/bbb-<crc32>-<crc32>.bmap   the image's bmap
+ │     run/tftproot/post-<crc32>-<crc32>.sh    the post-install script, if any
+ │     POST /report → run/logs/flash-reports.log
  └─ usb-station container (snagrecover)
           │ 1. board ROM (USB boot) ← recovery u-boot-spl.bin ← recovery u-boot.img
           ▼
@@ -57,8 +57,8 @@ The flasher is its own kernel (`linux-yocto-flasher`: linux-yocto plus
 handling it relies on) with a busybox + zstd + bmaptool initramfs
 (`bbb-flasher-initramfs`). Its `/init` only fetches the flash script named
 on the kernel command line and runs it. All the flash logic is in that
-script, rendered by `stage.sh` from `flash.sh.in`, so changing how boards
-are flashed needs no Yocto rebuild.
+script, rendered by `stage.sh` from `stage/flash.sh.in`, so changing how
+boards are flashed needs no Yocto rebuild.
 Production boards run a stock U-Boot, so every re-flash goes through
 recovery: S2 at power-on, or the no-button wipe below.
 
@@ -71,23 +71,40 @@ bootloader on the eMMC prints plain `2026.01`.
 
 ## What's here
 
+At the top level is only what you run or edit:
+
 | File | What it does | Root? |
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the three containers: DHCP/TFTP, HTTP and the USB station | **sudo** |
-| `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
-| `dhcp-tftp/stage-inner.sh` | The half of `stage.sh` that runs in a container, from the `dhcp-tftp` image: makes the files and puts them into `tftproot/` | no |
-| `check_bmap.py` | Run by `dhcp-tftp/stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
-| `usb-station/station.sh` | The USB station, run in its container by `setup.sh`: runs snagrecover to load the recovery U-Boot into boards in USB boot mode | no |
+| `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `run/tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
-| `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
-| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, run the post-install script, report | |
-| `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
-| `http/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
-| `dhcp-tftp/`, `http/`, `usb-station/`, `docker-compose.yml` | The three containers | |
 
-Runtime output is gitignored: `tftproot/`, `state/` (rendered dnsmasq config
-and DHCP leases) and `logs/` (station logs, and `flash-reports.log` with one
-line per flashed board).
+`stage/` holds what `stage.sh` uses:
+
+| File | What it does |
+|---|---|
+| `stage-inner.sh` | The half of `stage.sh` that runs in a container, from the `dhcp-tftp` image: makes the files and puts them into `run/tftproot/` |
+| `check_bmap.py` | Run by `stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script |
+| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, run the post-install script, report |
+| `netflash.cmd.in` | Template for the U-Boot script that boots the flasher |
+| `recovery.yaml` | snagrecover firmware config, staged next to the binaries |
+
+`containers/` holds the three containers `setup.sh` runs:
+
+| File | What it does |
+|---|---|
+| `docker-compose.yml` | How the containers are built and run |
+| `dhcp-tftp/` | dnsmasq, with the template for its config. `stage.sh` also uses this image for its tools |
+| `http/` | `httpd.py`, the HTTP server: serves `run/tftproot/` to the flasher and logs each board's result |
+| `usb-station/` | `station.sh`, the USB station: runs snagrecover to load the recovery U-Boot into boards in USB boot mode |
+
+`run/` is generated and gitignored:
+
+| Directory | What's in it |
+|---|---|
+| `tftproot/` | What `stage.sh` staged, served over TFTP and HTTP |
+| `state/` | The rendered dnsmasq config and the DHCP leases |
+| `logs/` | Station logs, and `flash-reports.log` with one line per flashed board |
 
 ## Prerequisites
 
@@ -128,10 +145,11 @@ It then does the following:
 - inserts `INPUT` accepts for UDP 67/69, TCP 8080 (`BBB_HTTP_PORT`) and
   established traffic on that NIC only, ahead of ufw;
 - moves the NIC to firewalld's `trusted` zone if firewalld runs;
-- renders `dhcp-tftp/dnsmasq.conf.template` into `state/dnsmasq.conf`, then
-  starts the `bbb-flash-dhcp-tftp` (dnsmasq), `bbb-flash-http` and
-  `bbb-flash-usb-station` containers with host networking. The HTTP server
-  listens on 192.168.77.1 only, not on the host's other networks.
+- renders `containers/dhcp-tftp/dnsmasq.conf.template` into
+  `run/state/dnsmasq.conf`, then starts the `bbb-flash-dhcp-tftp` (dnsmasq),
+  `bbb-flash-http` and `bbb-flash-usb-station` containers with host
+  networking. The HTTP server listens on 192.168.77.1 only, not on the host's
+  other networks.
 
 Nothing is routed or NATed. Boards get no default route and no DNS.
 
@@ -140,7 +158,7 @@ NetworkManager setting are runtime-only, and the containers have no restart
 policy, so they don't come back on their own either. After a reboot, run
 `sudo ./setup.sh start <iface>` again.
 
-`start` and `stop` also hand `state/` and `logs/` back to the user who ran
+`start` and `stop` also hand `run/state/` and `run/logs/` back to the user who ran
 sudo, since the containers write there as root.
 
 ## Stage an image
@@ -158,11 +176,11 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
 ```
 
 - `<recovery-dir>` (`bbb-recovery/recovery`) must hold `u-boot-spl.bin` and
-  `u-boot.img`, copied to `tftproot/recovery/` with `recovery.yaml`. The USB
+  `u-boot.img`, copied to `run/tftproot/recovery/` with `recovery.yaml`. The USB
   station mounts only this directory.
 - `<flasher-dir>` (`bbb-recovery/flasher`) must hold `zImage`,
   `am335x-boneblack.dtb` and `initramfs.cpio.zst`, copied to
-  `tftproot/flasher/`.
+  `run/tftproot/flasher/`.
 - `<image>` is written to the eMMC from sector 0, so it must be a
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
   tarball, and it must be zstd-compressed: the `.wic.zst` Yocto deploys.
@@ -174,13 +192,13 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
   written and verified (see [Post-install scripts](#post-install-scripts)).
   `stage.sh` prints its name, or `Post-install: none`.
 
-To stage into another directory than `tftproot/`, set `BBB_TFTP_ROOT` in
+To stage into another directory than `run/tftproot/`, set `BBB_TFTP_ROOT` in
 `bbb-flasher.conf`. Setting it in the environment works for `stage.sh` only:
 sudo drops it, so `setup.sh` would still serve the directory in the conf file.
 
 The board decompresses with zstd as it writes, so the image is copied as
-is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
-next to `tftproot/flash-<crc32>.sh`, the flash script for it, which holds
+is, to `run/tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
+next to `run/tftproot/flash-<crc32>.sh`, the flash script for it, which holds
 the raw size, which blocks to write and their MD5. `netflash.scr` names that
 flash script. The digests
 and `mkimage` run inside the `dhcp-tftp` image, so the host needs no
@@ -194,7 +212,7 @@ eMMC before writing anything (`NETFLASH-FAIL`). `stage.sh` also refuses an
 image of 1 MiB or less, since that can't be a whole-disk image.
 
 To switch to another image, run `stage.sh` again. `setup.sh` needs no restart,
-unless you deleted `tftproot/` itself: the containers then still have the old
+unless you deleted `run/tftproot/` itself: the containers then still have the old
 directory mounted, so run `sudo ./setup.sh restart` after staging.
 
 `stage.sh` can run while boards are flashing. Every file is renamed into
@@ -250,10 +268,10 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb-ota/build/tmp/deploy/im
     $D/hockey-ota-image-beaglebone-yocto.rootfs.post-install.sh
 ```
 
-`stage.sh` copies the script to `tftproot/post-<crc32>-<crc32>.sh`, named by
+`stage.sh` copies the script to `run/tftproot/post-<crc32>-<crc32>.sh`, named by
 the CRC32s of the image and of the script, and puts that name and the script's
 MD5 in the flash script. Run `stage.sh` again after changing it: the board
-refuses a copy edited in `tftproot/`.
+refuses a copy edited in `run/tftproot/`.
 
 The board fetches and checks the script before it writes anything, so a missing
 or damaged one is a `NETFLASH-FAIL` that leaves the eMMC as it was. It runs it
@@ -275,7 +293,7 @@ last, after the verify and the clearing of the boot partitions:
 
 ### Changing how boards are flashed
 
-Edit `flash.sh.in` and run `stage.sh` again. It is a busybox `sh` script,
+Edit `stage/flash.sh.in` and run `stage.sh` again. It is a busybox `sh` script,
 filled in with the image's name, size and digests (`@...@`), and the next
 board that enters recovery runs it. The flasher's busybox is minimal: no
 `blockdev`, `devmem` or `head -c`. `dd` is the one from coreutils, which
@@ -316,8 +334,8 @@ it with:
 docker logs -f bbb-flash-usb-station
 ```
 
-It logs one line per event to `logs/usb-station.log`, and snagrecover's own
-log goes to `logs/snagrecover.log`. Both are rotated at 5 MiB, keeping one
+It logs one line per event to `run/logs/usb-station.log`, and snagrecover's own
+log goes to `run/logs/snagrecover.log`. Both are rotated at 5 MiB, keeping one
 old copy (`*.1`). **Only one board may be in USB boot mode at a time.**
 snagrecover uses fixed IPs and ports, so connect the next board after the
 station logs `RECOVERED`. The station logs a `WARNING` if it sees two.
@@ -338,7 +356,7 @@ Then put the board into USB boot mode in one of two ways.
    in 27 s). The flash script prints progress every 15 s.
 4. At `NETFLASH-OK`, with all four USR LEDs on, **unplug and replug USB** to
    boot the eMMC. The board was strapped for USB boot, so it doesn't reset
-   by itself. `logs/flash-reports.log` gets a line for the board.
+   by itself. `run/logs/flash-reports.log` gets a line for the board.
 
 **No button: wipe the boot area from Linux.** Use this when you can log in
 to the board. Check that `mmcblk1` is the eMMC first.
@@ -392,10 +410,10 @@ it in.
 In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
 `flasher.cfg` builds into the flasher kernel. With another flasher kernel
 that lacks it, the U-Boot steps still light USR0, but `NETFLASH-OK` and
-`NETFLASH-FAIL` show only on the console and in `logs/flash-reports.log`.
+`NETFLASH-FAIL` show only on the console and in `run/logs/flash-reports.log`.
 
 Every flasher result, OK or FAIL, is also POSTed to the host and appended
-to `logs/flash-reports.log`, one line per board with its MAC, image, CRC,
+to `run/logs/flash-reports.log`, one line per board with its MAC, image, CRC,
 duration, eMMC size and message. `./setup.sh status` shows the last ten.
 
 ## Troubleshooting
@@ -412,7 +430,7 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   `RECOVERED`.
 - **Station logs `ERROR: gadget poller exited`.** It restarts the poller
   by itself. If the message repeats, read the lines just before it in
-  `logs/usb-station.log` and `docker logs bbb-flash-usb-station`.
+  `run/logs/usb-station.log` and `docker logs bbb-flash-usb-station`.
 - **No `ROM gadget appeared` line.** The board isn't in USB boot mode: S2
   wasn't held at power-on, or the eMMC still boots. Look at the serial
   console, and check `lsusb` for `0451:6141`.
@@ -432,5 +450,5 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   must be present (`sudo iptables -S INPUT | grep <iface>`).
 - **Clean up after a crash:** `sudo ./setup.sh stop` removes the containers,
   firewall rules and IP. If the host rebooted since `start` (the record in
-  `/run` is gone), name the NIC: `sudo ./setup.sh stop <iface>`. The
+  `/run/bbb-flasher.state` is gone), name the NIC: `sudo ./setup.sh stop <iface>`. The
   station's network namespace disappears with its container.

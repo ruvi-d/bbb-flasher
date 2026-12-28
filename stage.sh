@@ -29,10 +29,10 @@
 #                              its raw contents
 #   bbb-<crc32>-<crc32>.bmap   a copy of the image's bmap, named by the CRC32s
 #                              of the image and of the bmap (HTTP)
-#   flash-<crc32>.sh           flash.sh.in filled in for this image (HTTP)
+#   flash-<crc32>.sh           stage/flash.sh.in filled in for this image (HTTP)
 #   post-<crc32>-<crc32>.sh    a copy of the post-install script, named by the
 #                              CRC32s of the image and of the script (HTTP)
-#   netflash.scr               netflash.cmd.in filled in, mkimage'd (TFTP)
+#   netflash.scr               stage/netflash.cmd.in filled in, mkimage'd (TFTP)
 #   netflash.cmd               the same script as text, for reference
 #   recovery/u-boot-spl.bin    first stage for the USB station
 #   recovery/u-boot.img
@@ -45,7 +45,7 @@
 # into recovery to flash the new image.
 #
 # The bmap check, the digests and mkimage run in the bbb-flasher-dhcp-tftp
-# image (see dhcp-tftp/stage-inner.sh), so the host needs only docker. No root
+# image (see stage/stage-inner.sh), so the host needs only docker. No root
 # needed.
 set -eu
 
@@ -122,13 +122,13 @@ check_post_install() {
 build_toolbox() {
   export BBB_TFTP_ROOT="$TFTP" SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
   # The classic builder ignores -q, so the output is shown only on failure.
-  if ! out="$(cd "$BBB_DIR" && docker compose build -q dhcp-tftp 2>&1)"; then
+  if ! out="$(cd "$BBB_DIR/containers" && docker compose build -q dhcp-tftp 2>&1)"; then
     echo "$out" >&2
     die "Building the bbb-flasher-dhcp-tftp image failed"
   fi
 }
 
-# Runs dhcp-tftp/stage-inner.sh, with every input at the path it expects.
+# Runs stage/stage-inner.sh, with every input at the path it expects.
 run_inner() {
   # Each file is mounted by itself, so that one that is a symlink works
   # wherever it points.
@@ -145,9 +145,9 @@ run_inner() {
   fi
   docker run --rm --user "$(id -u):$(id -g)" \
     -e BBB_IMAGE_NAME="$(safe_name "$IMG")" -e BBB_HTTP_PORT="$BBB_HTTP_PORT" \
-    -v "$BBB_DIR:/work:ro" -v "$IMG:/image:ro" -v "$BMAP:/image.bmap:ro" \
+    -v "$BBB_DIR/stage:/work:ro" -v "$IMG:/image:ro" -v "$BMAP:/image.bmap:ro" \
     -v "$TFTP:/tftp" "$@" \
-    --entrypoint /bin/sh bbb-flasher-dhcp-tftp /work/dhcp-tftp/stage-inner.sh
+    --entrypoint /bin/sh bbb-flasher-dhcp-tftp /work/stage-inner.sh
 }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac

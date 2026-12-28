@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Checks a raw disk image against its bmap, and prints what the flash script
-needs to know about both. Run by dhcp-tftp/stage-inner.sh, in the toolbox
+needs to know about both. Run by stage-inner.sh, in the toolbox
 container.
 
 Usage: zstd -dcq <image> | check_bmap.py <bmap>

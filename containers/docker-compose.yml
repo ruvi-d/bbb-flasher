@@ -16,8 +16,8 @@ services:
       - NET_RAW
       - NET_BIND_SERVICE
     volumes:
-      - ./state/dnsmasq.conf:/etc/dnsmasq.conf:ro
-      - ./state:/var/lib/misc
+      - ../run/state/dnsmasq.conf:/etc/dnsmasq.conf:ro
+      - ../run/state:/var/lib/misc
       - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
     # No restart policy on purpose: the static IP, firewall rules and
     # NetworkManager setting from setup.sh don't survive a host reboot, so
@@ -40,7 +40,7 @@ services:
       BBB_GID: ${BBB_GID:-0}
     volumes:
       - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
-      - ./logs:/logs
+      - ../run/logs:/logs
 
   # snagrecover USB first stage. Started/stopped by "sudo ./setup.sh" with
   # dhcp-tftp. Privileged with host networking: it creates its own network
@@ -57,10 +57,10 @@ services:
     privileged: true
     init: true
     environment:
-      # Owner for the files it writes in ./logs (it runs as root).
+      # Owner for the files it writes in ../run/logs (it runs as root).
       BBB_UID: ${BBB_UID:-0}
       BBB_GID: ${BBB_GID:-0}
     volumes:
       - ${BBB_TFTP_ROOT:?run via setup.sh}/recovery:/recovery:ro
-      - ./logs:/logs
+      - ../run/logs:/logs
     command: ["/recovery/recovery.yaml"]

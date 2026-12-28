@@ -13,7 +13,8 @@
 #
 # While started, the USB station loads the recovery U-Boot into any board that
 # shows up in USB boot mode. ONLY ONE BOARD AT A TIME: see "Flash boards" in
-# README.md. Its logs are logs/usb-station.log and logs/snagrecover.log.
+# README.md. Its logs are usb-station.log and snagrecover.log in
+# run/logs/.
 #
 # <iface> is the NIC of the dedicated flashing LAN (see "ip -br link"); it is
 # required, there is no default. stop/restart/status use the interface the
@@ -30,12 +31,13 @@ set -euo pipefail
 BBB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
-# Used by docker-compose.yml.
+# Used by containers/docker-compose.yml.
 export BBB_TFTP_ROOT SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
 
 STATE_FILE="/run/bbb-flasher.state"
-STATE_DIR="$BBB_DIR/state"
-LOG_DIR="$BBB_DIR/logs"
+RUN_DIR="$BBB_DIR/run"
+STATE_DIR="$RUN_DIR/state"
+LOG_DIR="$RUN_DIR/logs"
 # The user who ran sudo: owner of everything this script and the containers
 # leave in the repo, so it can be read and deleted without root.
 OWNER="${SUDO_UID:-0}:${SUDO_GID:-0}"
@@ -77,7 +79,7 @@ require_staged() {
   done
 }
 
-compose() { ( cd "$BBB_DIR" && docker compose "$@" ); }
+compose() { ( cd "$BBB_DIR/containers" && docker compose "$@" ); }
 
 # Interface recorded by the last start, or empty.
 recorded_iface() {
@@ -137,7 +139,7 @@ render_conf() {
       -e "s/@DHCP_START@/${BBB_DHCP_START}/g" \
       -e "s/@DHCP_END@/${BBB_DHCP_END}/g" \
       -e "s/@NETMASK@/${netmask}/g" \
-      "$BBB_DIR/dhcp-tftp/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
+      "$BBB_DIR/containers/dhcp-tftp/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
 }
 
 # Hand runtime files back to the invoking user. dnsmasq runs as root in its
@@ -207,6 +209,8 @@ start() {
   mkdir -p "$STATE_DIR" "$LOG_DIR"
   render_conf "$iface"
   give_back "$STATE_DIR" "$LOG_DIR"
+  # The mkdir above may have made run/ too; stage.sh must be able to write there.
+  [[ -z "${SUDO_UID:-}" ]] || chown "$OWNER" "$RUN_DIR"
 
   echo "Starting the DHCP/TFTP, HTTP and USB station containers..."
   compose up -d
