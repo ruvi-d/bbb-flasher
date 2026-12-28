@@ -75,7 +75,8 @@ bootloader on the eMMC prints plain `2026.01`.
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP and HTTP containers | **sudo** |
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
-| `check_bmap.py` | Run by `stage.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
+| `server/stage-inner.sh` | The half of `stage.sh` that runs in the server container: makes the files and puts them into `tftproot/` | no |
+| `check_bmap.py` | Run by `server/stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |

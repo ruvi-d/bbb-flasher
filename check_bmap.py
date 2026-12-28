@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 """Checks a raw disk image against its bmap, and prints what the flash script
-needs to know about both. Run by stage.sh, in the toolbox container.
+needs to know about both. Run by server/stage-inner.sh, in the toolbox
+container.
 
 Usage: zstd -dcq <image> | check_bmap.py <bmap>
 
-Prints one line, space-separated:
-  size         of the raw image, in bytes
-  crc32        of the raw image; it names the staged files
-  mbr          1 if the first sector has an MBR boot signature, or 0
-  block        the bmap's block size, in bytes
-  blocks       the number of blocks in the image
-  mapped       the number of those that the bmap maps
-  md5          of the mapped blocks, which the board checks after writing
-  first:count  each range of mapped blocks, in blocks
+Prints one <key>=<value> per line:
+  size    of the raw image, in bytes
+  crc32   of the raw image; it names the staged files
+  mbr     1 if the first sector has an MBR boot signature, or 0
+  block   the bmap's block size, in bytes
+  blocks  the number of blocks in the image
+  mapped  the number of those that the bmap maps
+  md5     of the mapped blocks, which the board checks after writing
+  ranges  the ranges of mapped blocks, as <first block>:<count>, space-separated
 
 The board zeroes the blocks that aren't mapped and never compares them with
 the image, so this checks that they are zeros. If they aren't, or if bmaptool
-would refuse the bmap, it prints "BAD <reason>" instead, and still exits with
+would refuse the bmap, it prints only bad=<reason>, and still exits with
 0. It does so only once it has read all of the image, so that zstd gets to
 report a corrupt image as such.
 """
@@ -85,7 +86,13 @@ if bmap:
     if sum(ranges[-1]) == blocks:
         mapped_md5.update(bytes(blocks * block - size if size < blocks * block else 0))
 if problem:
-    print("BAD", problem)
+    print("bad=%s" % problem)
 else:
-    print(size, "%08x" % crc, int(mbr[510:512] == b"\x55\xaa"), block, blocks, sum(n for _, n in ranges), mapped_md5.hexdigest(),
-          *("%d:%d" % r for r in ranges))
+    print("size=%d" % size)
+    print("crc32=%08x" % crc)
+    print("mbr=%d" % (mbr[510:512] == b"\x55\xaa"))
+    print("block=%d" % block)
+    print("blocks=%d" % blocks)
+    print("mapped=%d" % sum(n for _, n in ranges))
+    print("md5=%s" % mapped_md5.hexdigest())
+    print("ranges=%s" % " ".join("%d:%d" % r for r in ranges))
