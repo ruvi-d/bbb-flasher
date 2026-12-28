@@ -7,8 +7,9 @@
 # directory. Edit this template, not the rendered script; it takes effect at
 # the next stage.sh, with no rebuild of the initramfs.
 #
-# Only busybox (a minimal config: no blockdev, devmem, "head -c" or dd
-# iflag/conv), zstd, bmaptool and blkdiscard can be relied on.
+# Only busybox (a minimal config: no blockdev, devmem or "head -c"), zstd,
+# bmaptool and blkdiscard can be relied on, and "dd conv=fsync": bmaptool needs
+# coreutils, whose dd replaces busybox's. All of it is checked for below.
 #
 # The image's bmap lists the blocks that hold data; the rest are zeros. The
 # image's area of the eMMC is zeroed with TRIM, then the image is streamed to
@@ -22,8 +23,9 @@
 #
 # Once the image is verified, the eMMC's boot0 and boot1 hardware partitions
 # are zeroed, so the board does not keep the old install's U-Boot
-# environment (the OTA build keeps its A/B state there). If they can't be
-# zeroed, it's a failure, and the boot area is cleared as above.
+# environment (the OTA build keeps its A/B state there). If zeroing one fails,
+# the flash fails, and the boot area is cleared as above. One that doesn't
+# exist or can't be made writable is skipped: see clear_hwboot.
 #
 # If stage.sh was given a post-install script, it is fetched and checked
 # before anything is written, and run last: see run_post_install. A failing
@@ -123,16 +125,38 @@ emmc_ranges() {
 
 md5() { md5sum | cut -d' ' -f1; }
 
-# Zeroes the eMMC's boot area so the ROM doesn't boot a bad image.
-clear_boot() {
-  dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null && sync
-}
-
 # Read back from the eMMC itself, not the page cache: sync makes the cached
-# pages clean, so drop_caches can evict them.
+# pages clean, so drop_caches can evict them. sync doesn't report write errors
+# or flush the eMMC's own cache: for that, write with "dd conv=fsync".
 flush() {
   sync
   echo 3 > /proc/sys/vm/drop_caches
+}
+
+# is_zero <device> <block size> <count>: true if its first blocks read as zeros.
+is_zero() {
+  flush
+  got="$(dd if="$1" bs="$2" count="$3" 2>/dev/null | md5)"
+  want="$(dd if=/dev/zero bs="$2" count="$3" 2>/dev/null | md5)"
+  [ "$got" = "$want" ]
+}
+
+# Zeroes the eMMC's boot area so the ROM doesn't boot a bad image. True only if
+# the zeros are on the eMMC.
+clear_boot() {
+  # -b: without the device node, dd would create a plain file in /dev.
+  [ -b "/dev/$EMMC" ] &&
+    dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 conv=fsync 2>/dev/null &&
+    is_zero "/dev/$EMMC" $MIB 1
+}
+
+# clear_and_fail <reason> <what is on the eMMC>: any failure once the eMMC has
+# been written to.
+clear_and_fail() {
+  if clear_boot; then
+    fail "$1; the eMMC boot area is cleared so the board does not boot $2"
+  fi
+  fail "$1; the eMMC boot area could NOT be cleared: the board may boot $2"
 }
 
 # Zeroes the eMMC's boot hardware partitions (<eMMC>boot0 and boot1), whole,
@@ -164,14 +188,11 @@ clear_hwboot() {
     fi
     # Whole 512-byte sectors, the partition's exact size.
     secs="$(cat "/sys/block/$b/size")"
-    if ! dd if=/dev/zero of="/dev/$b" bs=512 count="$secs" 2>/tmp/dd.err; then
+    if ! dd if=/dev/zero of="/dev/$b" bs=512 count="$secs" conv=fsync 2>/tmp/dd.err; then
       err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
       hwboot_fail "zeroing /dev/$b failed${err:+ ($err)}"
     fi
-    flush
-    got="$(dd if="/dev/$b" bs=512 count="$secs" 2>/dev/null | md5)"
-    want="$(dd if=/dev/zero bs=512 count="$secs" 2>/dev/null | md5)"
-    [ "$got" = "$want" ] || hwboot_fail "/dev/$b reads back non-zero after zeroing"
+    is_zero "/dev/$b" 512 "$secs" || hwboot_fail "/dev/$b reads back non-zero after zeroing"
     echo 1 > "$ro" 2>/dev/null
     echo "netflash: /dev/$b zeroed ($((secs / 2)) KiB)"
     HWBOOT="${HWBOOT:+$HWBOOT }$b"
@@ -180,8 +201,7 @@ clear_hwboot() {
 
 hwboot_fail() {
   echo 1 > "$ro" 2>/dev/null
-  clear_boot
-  fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
+  clear_and_fail "$*" "the image, which was verified, with the old U-Boot environment"
 }
 
 # fetch <what> <file on the server> <md5> <local file>. Called before anything
@@ -210,10 +230,8 @@ zero_image_area() {
   [ "${max:-0}" -gt 0 ] || fail "this eMMC can't zero blocks with TRIM; nothing was written"
   echo "netflash: zeroing $SIZE_H of /dev/$EMMC with TRIM, do not power off"
   t="$(uptime_s)"
-  if ! blkdiscard -f -z -o 0 -l $((BLOCKS * BLOCK)) "/dev/$EMMC"; then
-    clear_boot
-    fail "zeroing /dev/$EMMC failed; its boot area is cleared"
-  fi
+  blkdiscard -f -z -o 0 -l $((BLOCKS * BLOCK)) "/dev/$EMMC" ||
+    clear_and_fail "zeroing /dev/$EMMC failed" "what is left of the old install"
   echo "netflash: zeroed in $(($(uptime_s) - t)) s"
 }
 
@@ -224,13 +242,27 @@ write_image() {
   bmaptool -q copy --no-verify --no-sig-verify --bmap /tmp/image.bmap - "/dev/$EMMC" \
     2>/tmp/write.err && cat > /dev/null
 }
-# bmaptool's last error (it prints a traceback as an error first), without the
-# colours and on one line.
-write_error() {
+
+# Why the download or the write failed, on one line. A failed download makes
+# zstd fail too, and then bmaptool, which blames the bmap: so the first of the
+# three with an error is the cause. When a later one fails first, SIGPIPE stops
+# those before it, without a message.
+stream_error() {
+  for c in wget zstd; do
+    err="$(awk 'NF { e = $0 } END { print substr(e, 1, 150) }' "/tmp/$c.err" 2>/dev/null)"
+    case "$err" in
+      '') continue ;;
+      "$c:"*) echo "$err" ;;
+      *) echo "$c: $err" ;;
+    esac
+    return
+  done
+  # bmaptool's last error (it prints a traceback as an error first), without
+  # the colours.
   sed "s/$(printf '\033')\[[0-9]*m//g" /tmp/write.err 2>/dev/null | awk '
     /^bmaptool: ERROR/ { e = ""; b = 1 }
     b && NF { e = e (e == "" ? "" : " ") $0 }
-    END { if (b) print substr(e, 1, 200) }'
+    END { if (b) print substr(e, 1, 150) }'
 }
 
 # MiB written to the eMMC since boot. The kernel counts zeroed blocks here too.
@@ -260,14 +292,18 @@ rescan_emmc() {
 }
 
 # Unmounts what the post-install script left mounted, newest first: every
-# mount after the first MOUNTS ones.
+# mount after the first MOUNTS ones. /proc/mounts has \040 for a space in a path,
+# \011 for a tab and \134 for a backslash.
 MOUNTS=""
 unmount_rest() {
   [ -n "$MOUNTS" ] || return 0
   rc=0
-  for m in $(awk -v n="$MOUNTS" 'NR > n { a[++i] = $2 } END { while (i) print a[i--] }' /proc/mounts); do
+  awk -v n="$MOUNTS" '
+    NR > n { gsub(/\\040/, " ", $2); gsub(/\\011/, "\t", $2); gsub(/\\134/, "\\", $2); a[++i] = $2 }
+    END { while (i) print a[i--] }' /proc/mounts > /tmp/mounts || rc=1
+  while IFS= read -r m; do
     umount "$m" || rc=1
-  done
+  done < /tmp/mounts
   return $rc
 }
 
@@ -288,11 +324,7 @@ run_post_install() {
 
 post_fail() {
   unmount_rest
-  # -b: without the device node, dd would create a plain file in /dev.
-  if [ -b "/dev/$EMMC" ] && clear_boot; then
-    fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it half set up"
-  fi
-  fail "$*; the image was verified, but the eMMC boot area could NOT be cleared: the board may boot it half set up"
+  clear_and_fail "$*" "the image, which was verified, half set up"
 }
 
 echo "== netflash $IMAGE $STAMP (flasher) =="
@@ -305,6 +337,8 @@ for c in bmaptool blkdiscard; do
   command -v $c > /dev/null ||
     fail "this flasher has no $c: rebuild it and run stage.sh again; nothing was written"
 done
+dd if=/dev/zero of=/tmp/dd.test bs=1 count=1 conv=fsync 2>/dev/null ||
+  fail "this flasher's dd has no conv=fsync: rebuild it with coreutils and run stage.sh again; nothing was written"
 
 EMMC="$(find_emmc)" || fail "no eMMC found (no mmcblk with device type MMC)"
 EMMC_BYTES=$(($(cat "/sys/block/$EMMC/size") * 512))
@@ -321,6 +355,8 @@ zero_image_area
 # Stream: HTTP -> zstd -> bmaptool -> the eMMC, with no copy in RAM. pipefail
 # makes a failed or truncated download fail the write (zstd also rejects a
 # truncated stream). The read-back below catches anything that slips past.
+# -T: a stalled download fails after 30 s, not wget's default of 15 minutes. It
+# only counts time spent waiting for the server, not for the eMMC.
 echo "netflash: writing $FILE ($MAPPED_H of data in $SIZE_H) to /dev/$EMMC, do not power off"
 # Progress from the eMMC's sectors-written counter (it lags behind the page
 # cache).
@@ -332,10 +368,9 @@ W0="$(written_mib)"
 ) &
 PROGRESS=$!
 set -o pipefail
-if ! wget -q -O - "$BASE/$FILE" | zstd -dcq | write_image; then
-  err="$(write_error)"
-  clear_boot
-  fail "download or write failed${err:+ ($err)}; the eMMC is partly written, its boot area is cleared"
+if ! wget -q -T 30 -O - "$BASE/$FILE" 2>/tmp/wget.err | zstd -dcq 2>/tmp/zstd.err | write_image; then
+  err="$(stream_error)"
+  clear_and_fail "download or write failed${err:+ ($err)}" "a partly written image"
 fi
 set +o pipefail
 flush
@@ -345,8 +380,7 @@ echo "netflash: $MAPPED_H written in $(($(uptime_s) - T0)) s, verifying"
 
 GOT="$(emmc_ranges | md5)"
 if [ "$GOT" != "$RANGES_MD5" ]; then
-  clear_boot
-  fail "verify failed: md5 $GOT, expected $RANGES_MD5 (the eMMC holds a bad image, its boot area is cleared)"
+  clear_and_fail "verify failed: md5 $GOT, expected $RANGES_MD5" "a bad image"
 fi
 echo "netflash: md5 verified, clearing the boot hardware partitions"
 

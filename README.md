@@ -270,9 +270,9 @@ last, after the verify and the clearing of the boot partitions:
 Edit `flash.sh.in` and run `stage.sh` again. It is a busybox `sh` script,
 filled in with the image's name, size and digests (`@...@`), and the next
 board that enters recovery runs it. The flasher's busybox is minimal: no
-`blockdev`, `devmem`, `head -c` or `dd` flags beyond `bs`, `count`, `skip`
-and `seek`. It halts on any failure and must never return or reboot after a
-partial write.
+`blockdev`, `devmem` or `head -c`. `dd` is the one from coreutils, which
+bmaptool needs, so `conv=fsync` works. The script halts on any failure and
+must never return or reboot after a partial write.
 
 The script streams the image straight to the eMMC, then reads back what it
 wrote and checks its MD5. If the write or the verify fails, it zeroes the
@@ -377,7 +377,7 @@ it in.
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
 | USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s; `<size>` is only the blocks that hold data |
 | USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC), the eMMC boot partitions zeroed, and the post-install script (if any) done; resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the post-install script failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify, boot-partition clear or post-install script failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the post-install script failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify, boot-partition clear or post-install script failed, the eMMC boot area is cleared, so a power-cycle without S2 also lands in USB boot (unless the message says that it could NOT be cleared); otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
 In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
