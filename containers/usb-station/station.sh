@@ -53,15 +53,22 @@ fi
 
 poller_pid=""
 child_pid=""
+# cleanup <exit status>
 cleanup() {
   trap - EXIT INT TERM
   [ -n "$child_pid" ] && kill "$child_pid" 2>/dev/null || true
   [ -n "$poller_pid" ] && kill "$poller_pid" 2>/dev/null || true
   ip netns delete "$NETNS" 2>/dev/null || true
-  log "stopped"
-  exit 0
+  if [ "$1" -eq 0 ]; then
+    log "stopped"
+  else
+    log "ERROR: stopped by a failed command (exit status $1), see docker logs"
+  fi
+  exit "$1"
 }
-trap cleanup EXIT INT TERM
+# INT and TERM are "docker stop", which isn't a failure.
+trap 'cleanup $?' EXIT
+trap 'cleanup 0' INT TERM
 
 ip netns delete "$NETNS" 2>/dev/null || true
 ip netns add "$NETNS"

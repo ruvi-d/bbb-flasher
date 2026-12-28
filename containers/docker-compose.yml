@@ -32,6 +32,8 @@ services:
     image: bbb-flasher-http
     container_name: bbb-flash-http
     network_mode: host
+    # Python as PID 1 would ignore SIGTERM, and take 10 s to stop.
+    init: true
     environment:
       BBB_HOST_IP: ${BBB_HOST_IP:?run via setup.sh}
       BBB_HTTP_PORT: ${BBB_HTTP_PORT:?run via setup.sh}

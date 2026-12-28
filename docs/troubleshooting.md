@@ -60,6 +60,10 @@ about 4 minutes, and tries again.
 - **Cleaning up after a crash.** `sudo ./setup.sh stop` removes the containers, the
   firewall rules and the IP. If the host has rebooted since `start`, name the NIC:
   `sudo ./setup.sh stop <iface>`.
+- **`start` ends with `ERROR: the … container isn't running`.** The container's last
+  output is printed below it. A common cause is that another program uses its port:
+  UDP 67 or 69 for `dhcp-tftp`, TCP 8080 for `http` (`sudo ss -lnptu` shows which).
+  Fix it, then run `sudo ./setup.sh restart`.
 - **You deleted `run/tftproot/`.** The containers still have the old directory
   mounted. Run `stage.sh`, then `sudo ./setup.sh restart`.
 - **`.stage exists`.** Another `stage.sh` is running, or one was killed. If none is

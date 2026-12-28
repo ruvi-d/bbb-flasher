@@ -149,6 +149,24 @@ give_back() {
   chown -R "$OWNER" "$@" 2>/dev/null || true
 }
 
+# "compose up -d" succeeds even if a container exits right away, for example
+# because its port is taken. Give them a moment, then check that all still run.
+check_containers() {
+  local running service failed=()
+  sleep 3
+  running="$(compose ps --status running --services)"
+  for service in dhcp-tftp http usb-station; do
+    grep -qx "$service" <<< "$running" || failed+=("$service")
+  done
+  [[ ${#failed[@]} -gt 0 ]] || return 0
+  for service in "${failed[@]}"; do
+    echo "ERROR: the $service container isn't running. Its last output:" >&2
+    compose logs --no-log-prefix --tail 10 "$service" >&2 || true
+  done
+  echo "Fix that, then run: sudo $0 restart   (or undo everything: sudo $0 stop)" >&2
+  exit 1
+}
+
 start() {
   if [[ -z "${1:-}" ]]; then
     echo "Missing interface: sudo $0 start <iface>   (the flashing LAN NIC, see 'ip -br link')" >&2
@@ -214,6 +232,7 @@ start() {
 
   echo "Starting the DHCP/TFTP, HTTP and USB station containers..."
   compose up -d
+  check_containers
 
   echo "Done. Connect ONE board in USB boot mode at a time. Follow the logs with:"
   echo "  docker logs -f bbb-flash-usb-station   (USB recovery)"
