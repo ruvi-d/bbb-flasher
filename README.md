@@ -18,6 +18,7 @@ Host PC
  ├─ http container (httpd.py): HTTP on the flashing NIC's address
  │     tftproot/flash-<crc32>.sh      flash script made by stage.sh
  │     tftproot/bbb-<crc32>.img.zst   the image, named by its CRC
+ │     tftproot/post-<crc32>-<crc32>.sh  the post-install script, if any
  │     POST /report → logs/flash-reports.log
  └─ usb-station container (snagrecover)
           │ 1. board ROM (USB boot) ← recovery u-boot-spl.bin ← recovery u-boot.img
@@ -184,9 +185,10 @@ image of 1 MiB or less, since that can't be a whole-disk image.
 `stage.sh` can run while boards are flashing. Every file is renamed into
 place, the image first, then the flash script, then `netflash.scr`, so
 nothing is ever served half-copied or names a file that isn't there yet.
-The image and flash script the previous `netflash.scr` named are kept, so a
-board that fetched the old script just before still finds them. Older ones
-are removed.
+It then removes the images and scripts of earlier runs. A board that is
+already downloading its image finishes normally. One that has fetched the old
+`netflash.scr` but not got that far (it is still booting the flasher) ends in
+`NETFLASH-FAIL`: power-cycle it into recovery to flash the new image.
 
 ### Post-install scripts
 
@@ -203,9 +205,14 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb-ota/build/tmp/deploy/im
     $D/hockey-ota-image-beaglebone-yocto.rootfs.post-install.sh
 ```
 
-`stage.sh` copies the script into `flash-<crc32>.sh`, so run `stage.sh` again
-after changing it. On the board, after the verify and the clearing of the boot
-partitions:
+`stage.sh` copies the script to `tftproot/post-<crc32>-<crc32>.sh`, named by
+the CRC32s of the image and of the script, and puts that name and the script's
+MD5 in the flash script. Run `stage.sh` again after changing it: the board
+refuses a copy edited in `tftproot/`.
+
+The board fetches and checks the script before it writes anything, so a missing
+or damaged one is a `NETFLASH-FAIL` that leaves the eMMC as it was. It runs it
+last, after the verify and the clearing of the boot partitions:
 
 - The script runs as a separate process, with the flasher's busybox `sh` (see
   the limits [below](#changing-how-boards-are-flashed)), as root and with no

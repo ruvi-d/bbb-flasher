@@ -10,7 +10,8 @@
 # streams the image onto the eMMC, reads it back and checks its MD5, then
 # resets into the new image or asks for a power-cycle. The script and the image are named by the
 # image's CRC32, so a board that fetched this script gets the matching
-# flash script and image even if stage.sh runs again meanwhile.
+# flash script and image, or none if stage.sh has staged another image since
+# (it removes the old ones): then it halts, and needs another power-cycle.
 #
 # If the flasher can't be fetched or booted, this halts with USR0 blinking
 # and never returns. Power-cycle into recovery to retry.

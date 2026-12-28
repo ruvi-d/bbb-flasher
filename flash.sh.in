@@ -23,9 +23,9 @@
 # environment (the OTA build keeps its A/B state there). If they can't be
 # zeroed, it's a failure, and the boot area is cleared as above.
 #
-# Last, if stage.sh was given a post-install script, it runs that: see
-# run_post_install. A failing script fails the flash, and the boot area is
-# cleared as above.
+# If stage.sh was given a post-install script, it is fetched and checked
+# before anything is written, and run last: see run_post_install. A failing
+# script fails the flash, and the boot area is cleared as above.
 #
 # On ANY failure it halts with NETFLASH-FAIL and never returns or reboots.
 # Power-cycle into recovery to retry. Every outcome is POSTed to the host's
@@ -38,8 +38,11 @@ CRC='@CRC@'
 MD5='@MD5@'
 SIZE=@SIZE@
 SIZE_H='@SIZE_H@'
-# Name of the post-install script, empty if there is none.
+# The post-install script: its name, for display, and the file on the server.
+# Empty if there is none.
 POST='@POST@'
+POST_FILE='@POST_FILE@'
+POST_MD5='@POST_MD5@'
 
 BASE="$BBBFLASH_BASE"
 MIB=1048576
@@ -182,12 +185,21 @@ hwboot_fail() {
   fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
 }
 
-# The post-install script given to stage.sh, which puts its text in place of
-# the marker line.
-write_post_install() {
-  cat > /tmp/post-install.sh <<'__BBBFLASH_POST_INSTALL_END__'
-#__BBBFLASH_POST_INSTALL__
-__BBBFLASH_POST_INSTALL_END__
+# Fetches the post-install script, if any. Called before anything is written,
+# so that a missing or damaged one leaves the eMMC as it was.
+fetch_post_install() {
+  [ -n "$POST" ] || return 0
+  n=0
+  until wget -q -T 10 -O /tmp/post-install.sh "$BASE/$POST_FILE"; do
+    n=$((n + 1))
+    [ $n -lt 5 ] || fail "could not fetch post-install script $POST_FILE; nothing was written"
+    echo "netflash: fetching $POST_FILE failed, retrying"
+    sleep 2
+  done
+  got="$(md5 < /tmp/post-install.sh)"
+  [ "$got" = "$POST_MD5" ] ||
+    fail "post-install script $POST_FILE has md5 $got, expected $POST_MD5; nothing was written"
+  echo "netflash: fetched post-install script $POST"
 }
 
 # Makes the kernel read the new partition table: writing the whole disk does
@@ -229,7 +241,6 @@ run_post_install() {
   [ -n "$POST" ] || return 0
   echo "netflash: running post-install script $POST"
   rescan_emmc || post_fail "could not re-read the partition table for the post-install script"
-  write_post_install || post_fail "could not write the post-install script to /tmp"
   MOUNTS="$(wc -l < /proc/mounts)"
   BBBFLASH_EMMC="/dev/$EMMC" sh /tmp/post-install.sh < /dev/null ||
     post_fail "post-install script $POST failed with status $?"
@@ -260,6 +271,8 @@ echo "netflash: eMMC is /dev/$EMMC, $EMMC_MIB MiB"
 if [ "$SIZE" -gt "$EMMC_BYTES" ]; then
   fail "image is $((SIZE / MIB)) MiB, the eMMC only $EMMC_MIB MiB; nothing was written"
 fi
+
+fetch_post_install
 
 # Stream: HTTP -> zstd -> the eMMC from 0, with no copy in RAM. pipefail
 # makes a failed or truncated download fail the write (zstd also rejects a

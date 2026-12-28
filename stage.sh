@@ -25,8 +25,9 @@
 # Produces in BBB_TFTP_ROOT (from bbb-flasher.conf, or the environment):
 #   bbb-<crc32>.img.zst        a copy of the image, named by the CRC32 of
 #                              its raw contents
-#   flash-<crc32>.sh           flash.sh.in filled in for this image, with
-#                              the post-install script inside (HTTP)
+#   flash-<crc32>.sh           flash.sh.in filled in for this image (HTTP)
+#   post-<crc32>-<crc32>.sh    a copy of the post-install script, named by the
+#                              CRC32s of the image and of the script (HTTP)
 #   netflash.scr               netflash.cmd.in filled in, mkimage'd (TFTP)
 #   netflash.cmd               the same script as text, for reference
 #   recovery/u-boot-spl.bin    first stage for the USB station
@@ -34,9 +35,10 @@
 #   recovery/recovery.yaml
 #   flasher/{zImage,am335x-boneblack.dtb,initramfs.cpio.zst}   (TFTP)
 #
-# Safe to run while boards are flashing: the image and flash script the
-# previous netflash.scr names are kept, so a board that already fetched that
-# script still finds them. Older ones are removed.
+# The images and scripts of earlier runs are removed. A board that is already
+# downloading its image finishes normally. One that has fetched the previous
+# netflash.scr but not got that far fails with NETFLASH-FAIL: power-cycle it
+# into recovery to flash the new image.
 #
 # The digests and mkimage run inside the bbb-flasher-server
 # image, so the host needs only docker. No root needed.
@@ -140,14 +142,7 @@ esac
 [ "$(od -An -tx1 -N4 "$FLASHER/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
   echo "WARNING: $FLASHER/initramfs.cpio.zst is not zstd-compressed" >&2
 
-# The lines in flash.sh.in that the post-install script goes between.
-POST_MARK='#__BBBFLASH_POST_INSTALL__'
-POST_END='__BBBFLASH_POST_INSTALL_END__'
-if [ -n "$POST" ]; then
-  sh -n "$POST" || die "post-install script $POST_NAME has a syntax error"
-  ! grep -qxF "$POST_END" "$POST" ||
-    die "post-install script $POST_NAME contains the line $POST_END, which would end it early"
-fi
+[ -z "$POST" ] || sh -n "$POST" || die "post-install script $POST_NAME has a syntax error"
 
 mkdir -p "$TFTP/recovery" "$TFTP/flasher"
 tmp="$TFTP/.stage.$$"
@@ -190,6 +185,16 @@ if [ "$SIZE" -gt $((3584 * 1024 * 1024)) ]; then
   echo "         (about 3.5 GiB). The flasher refuses it on boards where it doesn't fit." >&2
 fi
 
+# Named by its own CRC as well, so that a board never gets another version of
+# the script than the one its flash script was made for.
+POST_FILE="" POST_MD5=""
+if [ -n "$POST" ]; then
+  cp "$POST" "$tmp/post.sh"
+  POST_FILE="post-$CRC-$(python3 -Ic 'import sys, zlib
+print("%08x" % zlib.crc32(sys.stdin.buffer.read()))' < "$tmp/post.sh").sh"
+  POST_MD5="$(md5sum < "$tmp/post.sh" | cut -d' ' -f1)"
+fi
+
 STAMP="$(date -u -r "$IMG" '+%Y-%m-%dT%H:%M:%SZ')"
 render() {
   sed -e "s/@CRC@/$CRC/g" \
@@ -202,6 +207,8 @@ render() {
       -e "s/@IMAGE@/$NAME/g" \
       -e "s/@STAMP@/$STAMP/g" \
       -e "s/@POST@/$POST_NAME/g" \
+      -e "s/@POST_FILE@/$POST_FILE/g" \
+      -e "s/@POST_MD5@/$POST_MD5/g" \
       "$1" > "$2"
   if grep -q '@[A-Z_]*@' "$2"; then
     echo "unfilled placeholder in $(basename "$1"):" >&2
@@ -211,28 +218,9 @@ render() {
 }
 render "$BBB_DIR/netflash.cmd.in" "$tmp/netflash.cmd"
 render "$BBB_DIR/flash.sh.in" "$tmp/$SCRIPT"
-if [ -n "$POST" ]; then
-  # After render, so that it leaves any @...@ in the post-install script alone.
-  grep -qxF "$POST_MARK" "$tmp/$SCRIPT" || die "flash.sh.in has no $POST_MARK line"
-  sed -e "/^$POST_MARK\$/{" -e "r $POST" -e d -e '}' "$tmp/$SCRIPT" > "$tmp/$SCRIPT.post"
-  mv "$tmp/$SCRIPT.post" "$tmp/$SCRIPT"
-fi
 sh -n "$tmp/$SCRIPT" || die "rendered $SCRIPT has a syntax error"
 mkimage -A arm -O linux -T script -C none -n "netflash $STAMP" \
   -d "$tmp/netflash.cmd" "$tmp/netflash.scr" >/dev/null
-
-# The CRC the live netflash.scr names (empty if none): a board may have
-# fetched that script already and still need its flash script and image.
-PREV=""
-PREV_OLD_FLASHER=""
-if [ -f "$TFTP/netflash.scr" ]; then
-  PREV="$(grep -oE '(flash|bbb)-[0-9a-f]{8}' "$TFTP/netflash.scr" | head -n 1 | sed 's/.*-//')" || true
-  # Before the flasher moved to flasher/, netflash.scr booted it from
-  # recovery/flasher/.
-  if grep -q 'recovery/flasher/' "$TFTP/netflash.scr"; then
-    PREV_OLD_FLASHER=1
-  fi
-fi
 
 # Everything is staged in $tmp (same filesystem) and renamed into place, so
 # dnsmasq, the HTTP server and the USB station never serve a half-copied file.
@@ -248,35 +236,31 @@ done
 for f in $FLASHER_FILES; do
   mv -f "$tmp/flasher/$f" "$TFTP/flasher/$f"
 done
-# Image, then flash script, then netflash.scr: nothing may name a file that
-# isn't there yet.
+# Image and post-install script, then flash script, then netflash.scr: nothing
+# may name a file that isn't there yet.
 mv -f "$tmp/image.zst" "$TFTP/$FILE"
+if [ -n "$POST" ]; then
+  chmod 0644 "$tmp/post.sh"
+  mv -f "$tmp/post.sh" "$TFTP/$POST_FILE"
+fi
 mv -f "$tmp/$SCRIPT" "$TFTP/$SCRIPT"
 mv -f "$tmp/netflash.scr" "$TFTP/netflash.scr"
 mv -f "$tmp/netflash.cmd" "$TFTP/netflash.cmd"
 
-# Keep this image's files and those the previous script named; drop the
-# rest, including gzip images from the old U-Boot gzwrite flasher.
-for f in "$TFTP"/bbb-*.img.zst "$TFTP"/flash-*.sh "$TFTP"/bbb-*.img.gz "$TFTP"/bbb*.wic.gz; do
+# Drop the files of earlier runs, including gzip images from the old U-Boot
+# gzwrite flasher.
+for f in "$TFTP"/bbb-*.img.zst "$TFTP"/flash-*.sh "$TFTP"/post-*.sh "$TFTP"/bbb-*.img.gz "$TFTP"/bbb*.wic.gz; do
   [ -e "$f" ] || continue
   n="$(basename "$f")"
-  case "$n" in *"$CRC"*) continue ;; esac
-  if [ -n "$PREV" ]; then
-    case "$n" in *"$PREV"*) continue ;; esac
-  fi
+  case "$n" in "$FILE"|"$SCRIPT"|"$POST_FILE") continue ;; esac
   rm -f "$f"
   echo "Removed old $n"
 done
 # The flasher used to live in recovery/flasher/, inside the directory the
-# USB station mounts. Remove it, unless the previous netflash.scr still
-# boots it from there; then the next stage.sh does.
+# USB station mounts.
 if [ -d "$TFTP/recovery/flasher" ]; then
-  if [ -n "$PREV_OLD_FLASHER" ]; then
-    echo "Kept:   recovery/flasher/ (named by the previous netflash.scr; the next stage.sh removes it)"
-  else
-    rm -rf "$TFTP/recovery/flasher"
-    echo "Removed old recovery/flasher/ (the flasher is in flasher/ now)"
-  fi
+  rm -rf "$TFTP/recovery/flasher"
+  echo "Removed old recovery/flasher/ (the flasher is in flasher/ now)"
 fi
 
 echo "Post-install: ${POST_NAME:-none}"
@@ -285,6 +269,5 @@ echo "Built:  $STAMP"
 echo "Raw:    $SIZE bytes"
 echo "CRC32:  $CRC"
 echo "MD5:    $MD5 (checked by the board after writing)"
-[ -n "$PREV" ] && [ "$PREV" != "$CRC" ] && echo "Kept:   files for $PREV (named by the previous netflash.scr)"
-cd "$TFTP" && ls -l "$FILE" "$SCRIPT" netflash.scr recovery/*.* flasher/* | sed 's/^/  /'
+cd "$TFTP" && ls -l "$FILE" "$SCRIPT" ${POST_FILE:+"$POST_FILE"} netflash.scr recovery/*.* flasher/* | sed 's/^/  /'
 dumpimage -l "$TFTP/netflash.scr" | sed 's/^/  /'
