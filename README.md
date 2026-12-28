@@ -7,7 +7,8 @@ it fits on the eMMC (see [Stage an image](#stage-an-image)). The board
 streams the image and writes it as it arrives, so its size isn't limited by
 the board's RAM.
 
-The AM335x ROM can't boot from Ethernet, so the first stage goes over USB:
+The AM335x ROM supports Ethernet boot, but the BBB's SYSBOOT strapping
+doesn't select it without board rework, so the first stage goes over USB:
 
 ```
 Host PC
