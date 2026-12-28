@@ -93,8 +93,6 @@ $YOCTO_HINT"
     [ -s "$POST" ] || die "post-install script '$POST' is empty"
   fi
   case "$BBB_HTTP_PORT" in ''|*[!0-9]*) die "BBB_HTTP_PORT must be a number, got '$BBB_HTTP_PORT'" ;; esac
-  REC="$(cd "$REC" && pwd)"
-  FLASHER="$(cd "$FLASHER" && pwd)"
   IMG="$(readlink -f "$IMG")"
   BMAP="${IMG%.zst}.bmap"
   [ -f "$BMAP" ] || die "bmap '$BMAP' not found: the image's bmap must be next to it.
@@ -118,10 +116,22 @@ make it before compressing: bmaptool create -o <image>.bmap <image>"
     echo "$out" >&2
     die "Building the bbb-flasher-server image failed"
   fi
+  # Also keeps two runs from staging at the same time.
+  [ ! -e "$TFTP/.stage" ] || die "$TFTP/.stage exists: another stage.sh is running, or one was killed.
+If none is running, remove it: rm -r '$TFTP/.stage'"
+  # Each file is mounted by itself, so that one that is a symlink works wherever
+  # it points.
+  set --
+  for f in u-boot-spl.bin u-boot.img; do
+    set -- "$@" -v "$(readlink -f "$REC/$f"):/recovery/$f:ro"
+  done
+  for f in $FLASHER_FILES; do
+    set -- "$@" -v "$(readlink -f "$FLASHER/$f"):/flasher/$f:ro"
+  done
   docker run --rm --user "$(id -u):$(id -g)" \
     -e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" -e BBB_POST_NAME="$POST_NAME" \
     -e BBB_HTTP_PORT="$BBB_HTTP_PORT" -e BBB_TFTP_ROOT=/tftp \
-    -v "$BBB_DIR:/work:ro" -v "$REC:/recovery:ro" -v "$FLASHER:/flasher:ro" \
+    -v "$BBB_DIR:/work:ro" "$@" \
     -v "$IMG:/image:ro" -v "$BMAP:/image.bmap:ro" -v "$TFTP:/tftp" ${POST:+-v "$POST:/post-install:ro"} \
     --entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /flasher /image \
     ${POST:+/post-install}
@@ -154,7 +164,7 @@ esac
 [ -z "$POST" ] || sh -n "$POST" || die "post-install script $POST_NAME has a syntax error"
 
 mkdir -p "$TFTP/recovery" "$TFTP/flasher"
-tmp="$TFTP/.stage.$$"
+tmp="$TFTP/.stage"
 mkdir "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -166,7 +176,7 @@ echo "Image:  $NAME"
 # memory limit) can read it.
 set -o pipefail
 OUT="$(zstd -dcq -- "$IMG" | python3 -I "$BBB_DIR/check_bmap.py" "$BMAP")" ||
-  die "Could not decompress $NAME: truncated or corrupt?"
+  die "Could not decompress and check $NAME: see the error above"
 set +o pipefail
 case "$OUT" in BAD*) die "The bmap next to $NAME doesn't match it: ${OUT#BAD }" ;; esac
 set -- $OUT
@@ -227,9 +237,9 @@ s/@MAPPED_H@/$MAPPED_H/g
 EOF
 render() {
   sed -f "$tmp/render.sed" "$1" > "$2"
-  if grep -q '@[A-Z_]*@' "$2"; then
+  if grep -q '@[A-Z0-9_]*@' "$2"; then
     echo "unfilled placeholder in $(basename "$1"):" >&2
-    grep -n '@[A-Z_]*@' "$2" >&2
+    grep -n '@[A-Z0-9_]*@' "$2" >&2
     exit 1
   fi
 }
