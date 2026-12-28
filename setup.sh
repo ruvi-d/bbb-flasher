@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
-# Host-side setup for the BBB flashing LAN, and start/stop of the DHCP+TFTP
-# and HTTP containers. This is the only part that needs root.
+# Host-side setup for the BBB flashing LAN, and start/stop of the DHCP+TFTP,
+# HTTP and USB station containers. This is the only part that needs root.
 #
 # Usage:
-#   sudo ./setup.sh start <iface>   # static IP, firewall opening, start dnsmasq + HTTP containers
+#   sudo ./setup.sh start <iface>   # static IP, firewall opening, start the containers
 #   sudo ./setup.sh stop [iface]    # undo all of it, stop the containers
 #   sudo ./setup.sh restart         # stop, then start again on the same iface
 #   ./setup.sh status               # show interface, containers, leases, TFTP root, reports
+#
+# Run ./stage.sh first: start refuses to run with nothing staged. After that,
+# stage.sh can be run again at any time, without a restart here.
+#
+# While started, the USB station loads the recovery U-Boot into any board that
+# shows up in USB boot mode. ONLY ONE BOARD AT A TIME: see "Flash boards" in
+# README.md. Its logs are logs/usb-station.log and logs/snagrecover.log.
 #
 # <iface> is the NIC of the dedicated flashing LAN (see "ip -br link"); it is
 # required, there is no default. stop/restart/status use the interface the
@@ -15,7 +22,7 @@
 #
 # Nothing here routes or NATs: the flashing LAN stays isolated from the
 # host's other networks (no default route or DNS is handed out either).
-# Nothing here survives a reboot either (the server container has no restart
+# Nothing here survives a reboot either (the containers have no restart
 # policy): after a host reboot, run start again.
 
 set -euo pipefail
@@ -23,7 +30,7 @@ set -euo pipefail
 BBB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=bbb-flasher.conf
 . "$BBB_DIR/bbb-flasher.conf"
-# docker compose interpolates the whole file, the usb-station service included.
+# Used by docker-compose.yml.
 export BBB_TFTP_ROOT SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
 
 STATE_FILE="/run/bbb-flasher.state"
@@ -32,7 +39,7 @@ LOG_DIR="$BBB_DIR/logs"
 # The user who ran sudo: owner of everything this script and the containers
 # leave in the repo, so it can be read and deleted without root.
 OWNER="${SUDO_UID:-0}:${SUDO_GID:-0}"
-# The http container owns its report log to the same user.
+# The http and usb-station containers chown their logs to the same user.
 export BBB_UID="${SUDO_UID:-0}" BBB_GID="${SUDO_GID:-0}"
 
 usage() {
@@ -56,6 +63,18 @@ require_root() {
     echo "Must run as root: sudo $0 $*" >&2
     exit 1
   fi
+}
+
+# stage.sh puts netflash.scr in place after all the files it needs, so its
+# presence means a complete stage. The station needs recovery/.
+require_staged() {
+  local f
+  for f in netflash.scr recovery/recovery.yaml; do
+    if [[ ! -f "$BBB_TFTP_ROOT/$f" ]]; then
+      echo "$BBB_TFTP_ROOT/$f not found: run ./stage.sh <recovery-dir> <flasher-dir> <image> first." >&2
+      exit 1
+    fi
+  done
 }
 
 compose() { ( cd "$BBB_DIR" && docker compose "$@" ); }
@@ -157,6 +176,12 @@ start() {
     echo "Interface '$iface' carries the default route; refusing to serve DHCP on it." >&2
     exit 1
   fi
+  require_staged
+
+  # Before touching the host, so that a failed build leaves nothing to undo.
+  # The http service runs the image the server service builds.
+  echo "Building the container images (the first time takes a while)..."
+  compose build
 
   echo "Flashing LAN on '$iface': ${BBB_HOST_IP}/${BBB_PREFIX}, DHCP ${BBB_DHCP_START}-${BBB_DHCP_END}, HTTP port ${BBB_HTTP_PORT}"
   printf 'link_iface=%s\nhttp_port=%s\n' "$iface" "$BBB_HTTP_PORT" > "$STATE_FILE"
@@ -179,23 +204,18 @@ start() {
     firewall-cmd --zone=trusted --change-interface="$iface" >/dev/null
   fi
 
-  # Directories the containers bind-mount, owned by the invoking user so
-  # stage.sh (no sudo) can write the TFTP root.
-  mkdir -p "$STATE_DIR" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/flasher" "$LOG_DIR"
-  chown "$OWNER" "$BBB_TFTP_ROOT" "$BBB_TFTP_ROOT/recovery" "$BBB_TFTP_ROOT/flasher"
+  # Directories the containers bind-mount. stage.sh made the TFTP root.
+  mkdir -p "$STATE_DIR" "$LOG_DIR"
   render_conf "$iface"
   give_back "$STATE_DIR" "$LOG_DIR"
 
-  echo "Starting DHCP/TFTP and HTTP containers..."
-  # Build first: the http service runs the image the server service builds.
-  compose build server
-  compose up -d server http
+  echo "Starting the DHCP/TFTP, HTTP and USB station containers..."
+  compose up -d
 
-  if [[ ! -f "$BBB_TFTP_ROOT/netflash.scr" ]]; then
-    echo "NOTE: $BBB_TFTP_ROOT/netflash.scr is missing. Run ./stage.sh <recovery-dir> <flasher-dir> <image> before flashing."
-  fi
-  echo "Done. Follow the logs with: docker logs -f bbb-flash-server (DHCP/TFTP)"
-  echo "      and docker logs -f bbb-flash-http (flasher downloads and results)"
+  echo "Done. Connect ONE board in USB boot mode at a time. Follow the logs with:"
+  echo "  docker logs -f bbb-flash-usb-station   (USB recovery)"
+  echo "  docker logs -f bbb-flash-server        (DHCP/TFTP)"
+  echo "  docker logs -f bbb-flash-http          (flasher downloads and results)"
 }
 
 stop() {
@@ -206,7 +226,7 @@ stop() {
   fi
 
   echo "Stopping containers..."
-  compose --profile usb down || true
+  compose down || true
   give_back "$STATE_DIR" "$LOG_DIR"
 
   if [[ -z "$iface" ]]; then
@@ -261,6 +281,7 @@ restart() {
     echo "Not started (no $STATE_FILE); use: sudo $0 start <iface>" >&2
     exit 1
   fi
+  require_staged   # start checks it too, but by then everything is stopped
   stop "$iface"
   start "$iface"
 }

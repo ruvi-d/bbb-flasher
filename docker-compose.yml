@@ -1,5 +1,5 @@
 # Containers for the BBB flasher. Paths, addresses and versions come from
-# bbb-flasher.conf, exported by setup.sh / stage.sh / usb-station.sh; don't
+# bbb-flasher.conf, exported by setup.sh / stage.sh; don't
 # run "docker compose" here by hand unless you export BBB_TFTP_ROOT,
 # SNAGBOOT_VERSION, BBB_HOST_IP and BBB_HTTP_PORT yourself.
 name: bbb-flasher
@@ -43,11 +43,11 @@ services:
       - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
       - ./logs:/logs
 
-  # snagrecover USB first stage. Started by ./usb-station.sh (profile "usb").
-  # Privileged with host networking: it creates its own network namespace
-  # and moves the board's ROM/SPL USB-Ethernet gadget into it.
+  # snagrecover USB first stage. Started/stopped by "sudo ./setup.sh" with the
+  # server. Privileged with host networking: it creates its own network
+  # namespace and moves the board's ROM/SPL USB-Ethernet gadget into it. It
+  # exits if stage.sh hasn't run, which setup.sh checks. Same no-restart policy.
   usb-station:
-    profiles: ["usb"]
     build:
       context: usb-station
       args:
@@ -62,6 +62,6 @@ services:
       BBB_UID: ${BBB_UID:-0}
       BBB_GID: ${BBB_GID:-0}
     volumes:
-      - ${BBB_TFTP_ROOT:?run via usb-station.sh}/recovery:/recovery:ro
+      - ${BBB_TFTP_ROOT:?run via setup.sh}/recovery:/recovery:ro
       - ./logs:/logs
     command: ["/recovery/recovery.yaml"]

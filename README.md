@@ -73,11 +73,11 @@ bootloader on the eMMC prints plain `2026.01`.
 
 | File | What it does | Root? |
 |---|---|---|
-| `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the DHCP/TFTP and HTTP containers | **sudo** |
+| `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the three containers: DHCP/TFTP, HTTP and the USB station | **sudo** |
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
 | `server/stage-inner.sh` | The half of `stage.sh` that runs in the server container: makes the files and puts them into `tftproot/` | no |
 | `check_bmap.py` | Run by `server/stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
-| `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
+| `usb-station/station.sh` | The USB station, run in its container by `setup.sh`: runs snagrecover to load the recovery U-Boot into boards in USB boot mode | no |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
 | `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, run the post-install script, report | |
@@ -111,31 +111,34 @@ line per flashed board).
 ## One-time setup, and each session
 
 ```sh
+./stage.sh <recovery-dir> <flasher-dir> <image>  # first: see "Stage an image"
 ip -br link                  # find the flashing LAN NIC, e.g. enp9s0u1u4u4
-sudo ./setup.sh start <iface>  # 192.168.77.1/24 on it, DHCP .100-.199, start dnsmasq + HTTP
+sudo ./setup.sh start <iface>  # 192.168.77.1/24 on it, DHCP .100-.199, start the containers
 ./setup.sh status            # interface, containers, leases, TFTP root, last results
+docker logs -f bbb-flash-usb-station  # boards recovered over USB
 docker logs -f bbb-flash-server  # DHCP and TFTP
 docker logs -f bbb-flash-http    # flash script and image downloads, results
 sudo ./setup.sh stop         # undo everything (IP, firewall rules, containers)
 ```
 
-`setup.sh start <iface>` does the following:
+`setup.sh start <iface>` refuses to run until `stage.sh` has staged an image.
+It then does the following:
+- builds the container images, which takes a while the first time;
 - sets the static IP and tells NetworkManager to leave the NIC alone;
 - inserts `INPUT` accepts for UDP 67/69, TCP 8080 (`BBB_HTTP_PORT`) and
   established traffic on that NIC only, ahead of ufw;
 - moves the NIC to firewalld's `trusted` zone if firewalld runs;
 - renders `server/dnsmasq.conf.template` into `state/dnsmasq.conf`, then
-  starts the `bbb-flash-server` (dnsmasq) and `bbb-flash-http` containers
-  with host networking. The HTTP server listens on 192.168.77.1 only, not on
-  the host's other networks.
+  starts the `bbb-flash-server` (dnsmasq), `bbb-flash-http` and
+  `bbb-flash-usb-station` containers with host networking. The HTTP server
+  listens on 192.168.77.1 only, not on the host's other networks.
 
 Nothing is routed or NATed. Boards get no default route and no DNS.
 
 Nothing survives a host reboot: the IP, the firewall openings and the
-NetworkManager setting are runtime-only, and the server container has no
-restart policy, so dnsmasq and the HTTP server don't come back on their own
-either. After a
-reboot, run `sudo ./setup.sh start <iface>` again.
+NetworkManager setting are runtime-only, and the containers have no restart
+policy, so they don't come back on their own either. After a reboot, run
+`sudo ./setup.sh start <iface>` again.
 
 `start` and `stop` also hand `state/` and `logs/` back to the user who ran
 sudo, since the containers write there as root.
@@ -171,8 +174,9 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
   written and verified (see [Post-install scripts](#post-install-scripts)).
   `stage.sh` prints its name, or `Post-install: none`.
 
-To stage into another directory than `tftproot/`, set `BBB_TFTP_ROOT=<dir>` in
-the environment.
+To stage into another directory than `tftproot/`, set `BBB_TFTP_ROOT` in
+`bbb-flasher.conf`. Setting it in the environment works for `stage.sh` only:
+sudo drops it, so `setup.sh` would still serve the directory in the conf file.
 
 The board decompresses with zstd as it writes, so the image is copied as
 is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
@@ -188,6 +192,10 @@ on a 4 GB BBB, half that on the 2 GB rev B). `stage.sh` warns above
 3.5 GiB, and the flash script refuses an image bigger than the board's
 eMMC before writing anything (`NETFLASH-FAIL`). `stage.sh` also refuses an
 image of 1 MiB or less, since that can't be a whole-disk image.
+
+To switch to another image, run `stage.sh` again. `setup.sh` needs no restart,
+unless you deleted `tftproot/` itself: the containers then still have the old
+directory mounted, so run `sudo ./setup.sh restart` after staging.
 
 `stage.sh` can run while boards are flashing. Every file is renamed into
 place, the image first, then the flash script, then `netflash.scr`, so
@@ -300,11 +308,12 @@ the new image with the old state.
 
 ## Flash boards
 
-Start the station and leave it running:
+The USB station runs from `sudo ./setup.sh start <iface>` until `stop`, and
+loads the recovery U-Boot into any board that shows up in USB boot mode. Watch
+it with:
 
 ```sh
-./usb-station.sh             # foreground, Ctrl-C to stop
-./usb-station.sh -d          # or detached: docker logs -f bbb-flash-usb-station
+docker logs -f bbb-flash-usb-station
 ```
 
 It logs one line per event to `logs/usb-station.log`, and snagrecover's own
