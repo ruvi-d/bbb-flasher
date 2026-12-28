@@ -9,6 +9,11 @@ boards, several at once if you like.
 > answers every DHCP request on that network, any board in USB boot mode is
 > erased without asking, and our images allow root SSH with an empty password.
 
+The switch and USB hub are a programming station: a board is flashed there,
+unplugged, and taken elsewhere to be used. **Don't power a flashed board on again
+at the station.** As it boots from its eMMC, it can block the USB hub and make other
+boards fail (see [The USB station](docs/how-it-works.md#the-usb-station)).
+
 ## Quick start
 
 You need a Linux host with Docker (see [Prerequisites](#prerequisites)), and
@@ -38,8 +43,8 @@ docker logs -f bbb-flasher-usb-station
 after a second. The station logs `RECOVERED` within about 10 s.
 
 **4. Wait for all four USR LEDs to stay on**, about 2 minutes. Then unplug the
-USB and plug it back in, without S2, to boot the new image. You don't have to wait
-for one board to finish before starting the next.
+board and take it away: it boots the new image the next time it gets power. You
+don't have to wait for one board to finish before starting the next.
 
 If USR0 blinks instead, the flash failed: `./setup.sh status` shows why.
 
@@ -108,8 +113,7 @@ it in.
 ### Without the button
 
 If you can log in to the board, erase the start of its eMMC and reboot. It then
-falls back to USB boot, and resets into the new image by itself when it's done.
-Connect both cables first.
+falls back to USB boot.
 
 These commands stop the current install from booting. Check that the first line
 prints `MMC`; if it prints `SD`, `mmcblk1` is an SD card and not the eMMC.
@@ -138,7 +142,7 @@ addresses. The session hangs when the board reboots; that's expected.
 | LEDs | Console | Meaning |
 |---|---|---|
 | USR0 on | `netflash: …` | Flashing. Don't unplug it. |
-| USR0–3 on | `NETFLASH-OK` | Done and verified. Replug the USB, unless the board resets by itself. |
+| USR0–3 on | `NETFLASH-OK` | Done and verified. Unplug the board and take it away. One started without S2 resets into the new image instead. |
 | USR0 blinking | `NETFLASH-FAIL` | Failed. The line before it says why. Retry with S2. |
 
 If a board loses power while flashing, it may boot a half-written image. Flash it
@@ -160,6 +164,28 @@ address.
 
 After a host reboot, run `sudo ./setup.sh start <iface>` again: nothing that
 `setup.sh` sets up survives one.
+
+## Why not snagfactory?
+
+The first stage uses snagrecover, from [snagboot](https://github.com/bootlin/snagboot).
+Snagboot also has snagfactory, which recovers and flashes several boards at once, but
+as of version 3.1.0 it can't recover a BeagleBone Black:
+
+- Its recovery step fails right away on the AM335x. snagrecover's AM335x code needs
+  options that snagfactory doesn't pass.
+- Fixing that would not be enough for several boards. The AM335x ROM loads its
+  bootloader over a USB *network* link, and snagrecover uses the same IP addresses and
+  ports for every board. Snagfactory runs all boards in one network namespace, where
+  they would clash.
+
+So the USB station here runs snagrecover itself, once per board, each in a network
+namespace of its own. That needs no changes to snagboot. See
+[The USB station](docs/how-it-works.md#the-usb-station) for how it works.
+
+Snagfactory also writes the image over USB, with fastboot. Here, USB only starts the
+board, and Linux on the board does the rest over Ethernet. That is what allows writing
+only the blocks that hold data, verifying them on the board, and running post-install
+scripts: see [Why USB, then Ethernet](docs/how-it-works.md#why-usb-then-ethernet).
 
 ## What's here
 
