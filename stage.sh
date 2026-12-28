@@ -44,8 +44,9 @@
 # netflash.scr but not got that far fails with NETFLASH-FAIL: power-cycle it
 # into recovery to flash the new image.
 #
-# The bmap check, the digests and mkimage run in the bbb-flasher-server image
-# (see server/stage-inner.sh), so the host needs only docker. No root needed.
+# The bmap check, the digests and mkimage run in the bbb-flasher-dhcp-tftp
+# image (see dhcp-tftp/stage-inner.sh), so the host needs only docker. No root
+# needed.
 set -eu
 
 RECOVERY_FILES="u-boot-spl.bin u-boot.img"
@@ -121,13 +122,13 @@ check_post_install() {
 build_toolbox() {
   export BBB_TFTP_ROOT="$TFTP" SNAGBOOT_VERSION BBB_HOST_IP BBB_HTTP_PORT
   # The classic builder ignores -q, so the output is shown only on failure.
-  if ! out="$(cd "$BBB_DIR" && docker compose build -q server 2>&1)"; then
+  if ! out="$(cd "$BBB_DIR" && docker compose build -q dhcp-tftp 2>&1)"; then
     echo "$out" >&2
-    die "Building the bbb-flasher-server image failed"
+    die "Building the bbb-flasher-dhcp-tftp image failed"
   fi
 }
 
-# Runs server/stage-inner.sh, with every input at the path it expects.
+# Runs dhcp-tftp/stage-inner.sh, with every input at the path it expects.
 run_inner() {
   # Each file is mounted by itself, so that one that is a symlink works
   # wherever it points.
@@ -146,7 +147,7 @@ run_inner() {
     -e BBB_IMAGE_NAME="$(safe_name "$IMG")" -e BBB_HTTP_PORT="$BBB_HTTP_PORT" \
     -v "$BBB_DIR:/work:ro" -v "$IMG:/image:ro" -v "$BMAP:/image.bmap:ro" \
     -v "$TFTP:/tftp" "$@" \
-    --entrypoint /bin/sh bbb-flasher-server /work/server/stage-inner.sh
+    --entrypoint /bin/sh bbb-flasher-dhcp-tftp /work/dhcp-tftp/stage-inner.sh
 }
 
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac

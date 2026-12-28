@@ -137,7 +137,7 @@ render_conf() {
       -e "s/@DHCP_START@/${BBB_DHCP_START}/g" \
       -e "s/@DHCP_END@/${BBB_DHCP_END}/g" \
       -e "s/@NETMASK@/${netmask}/g" \
-      "$BBB_DIR/server/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
+      "$BBB_DIR/dhcp-tftp/dnsmasq.conf.template" > "$STATE_DIR/dnsmasq.conf"
 }
 
 # Hand runtime files back to the invoking user. dnsmasq runs as root in its
@@ -179,7 +179,6 @@ start() {
   require_staged
 
   # Before touching the host, so that a failed build leaves nothing to undo.
-  # The http service runs the image the server service builds.
   echo "Building the container images (the first time takes a while)..."
   compose build
 
@@ -214,7 +213,7 @@ start() {
 
   echo "Done. Connect ONE board in USB boot mode at a time. Follow the logs with:"
   echo "  docker logs -f bbb-flash-usb-station   (USB recovery)"
-  echo "  docker logs -f bbb-flash-server        (DHCP/TFTP)"
+  echo "  docker logs -f bbb-flash-dhcp-tftp     (DHCP/TFTP)"
   echo "  docker logs -f bbb-flash-http          (flasher downloads and results)"
 }
 

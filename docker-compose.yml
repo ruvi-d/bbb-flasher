@@ -6,10 +6,10 @@ name: bbb-flasher
 
 services:
   # DHCP + TFTP on the flashing NIC. Started/stopped by "sudo ./setup.sh".
-  server:
-    build: server
-    image: bbb-flasher-server
-    container_name: bbb-flash-server
+  dhcp-tftp:
+    build: dhcp-tftp
+    image: bbb-flasher-dhcp-tftp
+    container_name: bbb-flash-dhcp-tftp
     network_mode: host
     cap_add:
       - NET_ADMIN
@@ -25,14 +25,13 @@ services:
 
   # HTTP on the flashing NIC's address: the flasher kernel fetches its flash
   # script and streams the image from here, and POSTs results to /report.
-  # Started/stopped by "sudo ./setup.sh" with the server, from the image the
-  # server service builds. Same no-restart policy.
+  # Started/stopped by "sudo ./setup.sh" with dhcp-tftp. Same no-restart
+  # policy.
   http:
-    image: bbb-flasher-server
-    pull_policy: never
+    build: http
+    image: bbb-flasher-http
     container_name: bbb-flash-http
     network_mode: host
-    entrypoint: ["python3", "-I", "/usr/local/bin/bbb-httpd.py", "/srv/bbb-flash", "/logs/flash-reports.log"]
     environment:
       BBB_HOST_IP: ${BBB_HOST_IP:?run via setup.sh}
       BBB_HTTP_PORT: ${BBB_HTTP_PORT:?run via setup.sh}
@@ -43,8 +42,8 @@ services:
       - ${BBB_TFTP_ROOT:?run via setup.sh}:/srv/bbb-flash:ro
       - ./logs:/logs
 
-  # snagrecover USB first stage. Started/stopped by "sudo ./setup.sh" with the
-  # server. Privileged with host networking: it creates its own network
+  # snagrecover USB first stage. Started/stopped by "sudo ./setup.sh" with
+  # dhcp-tftp. Privileged with host networking: it creates its own network
   # namespace and moves the board's ROM/SPL USB-Ethernet gadget into it. It
   # exits if stage.sh hasn't run, which setup.sh checks. Same no-restart policy.
   usb-station:

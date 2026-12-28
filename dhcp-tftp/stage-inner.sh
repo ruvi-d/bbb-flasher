@@ -1,5 +1,5 @@
 #!/bin/sh
-# The half of stage.sh that runs in the bbb-flasher-server container, which has
+# The half of stage.sh that runs in the bbb-flasher-dhcp-tftp image, which has
 # zstd, python3 and mkimage. Not for running by hand: stage.sh checks the
 # inputs, and mounts them read-only at
 #   /recovery/, /flasher/    the files to stage from those directories, no others

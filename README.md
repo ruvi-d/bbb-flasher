@@ -12,7 +12,7 @@ doesn't select it without board rework, so the first stage goes over USB:
 
 ```
 Host PC
- ├─ server container (dnsmasq): DHCP + TFTP on the flashing NIC
+ ├─ dhcp-tftp container (dnsmasq): DHCP + TFTP on the flashing NIC
  │     tftproot/netflash.scr          U-Boot script made by stage.sh
  │     tftproot/flasher/              flasher kernel, DTB and initramfs
  ├─ http container (httpd.py): HTTP on the flashing NIC's address
@@ -75,15 +75,15 @@ bootloader on the eMMC prints plain `2026.01`.
 |---|---|---|
 | `setup.sh` | Static IP on the flashing NIC, firewall opening, start/stop of the three containers: DHCP/TFTP, HTTP and the USB station | **sudo** |
 | `stage.sh` | Puts an image, the recovery U-Boot and the flasher into `tftproot/`, with a `netflash.scr` and a flash script made for that image | no |
-| `server/stage-inner.sh` | The half of `stage.sh` that runs in the server container: makes the files and puts them into `tftproot/` | no |
-| `check_bmap.py` | Run by `server/stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
+| `dhcp-tftp/stage-inner.sh` | The half of `stage.sh` that runs in a container, from the `dhcp-tftp` image: makes the files and puts them into `tftproot/` | no |
+| `check_bmap.py` | Run by `dhcp-tftp/stage-inner.sh`: checks that the image's bmap matches it, and works out the CRC32, MD5 and block ranges for the flash script | no |
 | `usb-station/station.sh` | The USB station, run in its container by `setup.sh`: runs snagrecover to load the recovery U-Boot into boards in USB boot mode | no |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
 | `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, run the post-install script, report | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
-| `server/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
-| `server/`, `usb-station/`, `docker-compose.yml` | The three containers (`server` and `http` share one image) | |
+| `http/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
+| `dhcp-tftp/`, `http/`, `usb-station/`, `docker-compose.yml` | The three containers | |
 
 Runtime output is gitignored: `tftproot/`, `state/` (rendered dnsmasq config
 and DHCP leases) and `logs/` (station logs, and `flash-reports.log` with one
@@ -116,7 +116,7 @@ ip -br link                  # find the flashing LAN NIC, e.g. enp9s0u1u4u4
 sudo ./setup.sh start <iface>  # 192.168.77.1/24 on it, DHCP .100-.199, start the containers
 ./setup.sh status            # interface, containers, leases, TFTP root, last results
 docker logs -f bbb-flash-usb-station  # boards recovered over USB
-docker logs -f bbb-flash-server  # DHCP and TFTP
+docker logs -f bbb-flash-dhcp-tftp  # DHCP and TFTP
 docker logs -f bbb-flash-http    # flash script and image downloads, results
 sudo ./setup.sh stop         # undo everything (IP, firewall rules, containers)
 ```
@@ -128,8 +128,8 @@ It then does the following:
 - inserts `INPUT` accepts for UDP 67/69, TCP 8080 (`BBB_HTTP_PORT`) and
   established traffic on that NIC only, ahead of ufw;
 - moves the NIC to firewalld's `trusted` zone if firewalld runs;
-- renders `server/dnsmasq.conf.template` into `state/dnsmasq.conf`, then
-  starts the `bbb-flash-server` (dnsmasq), `bbb-flash-http` and
+- renders `dhcp-tftp/dnsmasq.conf.template` into `state/dnsmasq.conf`, then
+  starts the `bbb-flash-dhcp-tftp` (dnsmasq), `bbb-flash-http` and
   `bbb-flash-usb-station` containers with host networking. The HTTP server
   listens on 192.168.77.1 only, not on the host's other networks.
 
@@ -183,7 +183,7 @@ is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
 next to `tftproot/flash-<crc32>.sh`, the flash script for it, which holds
 the raw size, which blocks to write and their MD5. `netflash.scr` names that
 flash script. The digests
-and `mkimage` run inside the server image, so the host needs no
+and `mkimage` run inside the `dhcp-tftp` image, so the host needs no
 `u-boot-tools` or `zstd`. The image is rebuilt if its Dockerfile
 changed.
 
@@ -427,7 +427,7 @@ duration, eMMC size and message. `./setup.sh status` shows the last ten.
   flasher dir), or `bootz` failed (see the lines before it).
 - **`no eMMC found`.** The flasher kernel saw no `mmcblk` of type `MMC`. Look
   for `mmcblk` lines in the kernel log on the console.
-- **The board never gets a lease.** Check `docker logs bbb-flash-server` and
+- **The board never gets a lease.** Check `docker logs bbb-flash-dhcp-tftp` and
   `./setup.sh status`. The NIC must have 192.168.77.1, and the firewall rules
   must be present (`sudo iptables -S INPUT | grep <iface>`).
 - **Clean up after a crash:** `sudo ./setup.sh stop` removes the containers,
