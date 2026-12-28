@@ -37,9 +37,9 @@ gpio clear 53; gpio clear 54; gpio clear 55; gpio clear 56; gpio set 53
 setexpr sb *0x44E10040 % 0x20
 echo "netflash: fetching the flasher for @FILE@ (@ZST_H@, @SIZE_H@ raw)"
 if tftp ${kernel_addr_r} flasher/zImage && tftp ${fdt_addr_r} flasher/am335x-boneblack.dtb && tftp ${ramdisk_addr_r} flasher/initramfs.cpio.zst; then
-    setenv bootargs "console=ttyS0,115200n8 ip=${ipaddr}:${serverip}::${netmask}::eth0:off bbbflash.url=http://${serverip}:@HTTP_PORT@/flash-@CRC@.sh bbbflash.sysboot=${sb}"
-    echo "netflash: booting the flasher"
-    bootz ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r}
+  setenv bootargs "console=ttyS0,115200n8 ip=${ipaddr}:${serverip}::${netmask}::eth0:off bbbflash.url=http://${serverip}:@HTTP_PORT@/flash-@CRC@.sh bbbflash.sysboot=${sb}"
+  echo "netflash: booting the flasher"
+  bootz ${kernel_addr_r} ${ramdisk_addr_r}:${filesize} ${fdt_addr_r}
 fi
 echo "NETFLASH-FAIL @IMAGE@ (could not fetch or boot the flasher)"
 while true; do gpio toggle 53; sleep 1; done

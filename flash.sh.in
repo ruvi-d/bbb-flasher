@@ -43,7 +43,7 @@ T0="$(uptime_s)"
 MAC="$(cat /sys/class/net/eth0/address 2>/dev/null)"
 SYSBOOT=""
 for a in $(cat /proc/cmdline); do
-	case "$a" in bbbflash.sysboot=*) SYSBOOT="${a#bbbflash.sysboot=}" ;; esac
+  case "$a" in bbbflash.sysboot=*) SYSBOOT="${a#bbbflash.sysboot=}" ;; esac
 done
 EMMC=""
 EMMC_MIB=""
@@ -52,79 +52,79 @@ PROGRESS=""
 # USR0..3 = beaglebone:green:{heartbeat,mmc0,usr2,usr3}; skipped when the
 # kernel has no LED class.
 led() {
-	f="/sys/class/leds/beaglebone:green:$1"
-	[ -d "$f" ] || return 0
-	echo none > "$f/trigger" 2>/dev/null
-	echo "$2" > "$f/brightness"
+  f="/sys/class/leds/beaglebone:green:$1"
+  [ -d "$f" ] || return 0
+  echo none > "$f/trigger" 2>/dev/null
+  echo "$2" > "$f/brightness"
 }
 
 # Best effort: the result is on the console whether or not this gets through.
 report() {
-	# Form-encoded by hand: anything but these becomes "+", a space.
-	msg="$(printf %s "$2" | tr -c 'A-Za-z0-9._:/(),-' '+')"
-	wget -q -T 10 -O /dev/null \
-		--post-data "result=$1&mac=$MAC&image=$IMAGE&crc=$CRC&seconds=$(($(uptime_s) - T0))&emmc=$EMMC_MIB&msg=$msg" \
-		"$BASE/report" 2>/dev/null || true
+  # Form-encoded by hand: anything but these becomes "+", a space.
+  msg="$(printf %s "$2" | tr -c 'A-Za-z0-9._:/(),-' '+')"
+  wget -q -T 10 -O /dev/null \
+    --post-data "result=$1&mac=$MAC&image=$IMAGE&crc=$CRC&seconds=$(($(uptime_s) - T0))&emmc=$EMMC_MIB&msg=$msg" \
+    "$BASE/report" 2>/dev/null || true
 }
 
 fail() {
-	[ -n "$PROGRESS" ] && kill "$PROGRESS" 2>/dev/null
-	echo "netflash: $*"
-	echo "NETFLASH-FAIL $IMAGE"
-	report FAIL "$*"
-	led mmc0 0; led usr2 0; led usr3 0
-	while :; do led heartbeat 1; sleep 1; led heartbeat 0; sleep 1; done
+  [ -n "$PROGRESS" ] && kill "$PROGRESS" 2>/dev/null
+  echo "netflash: $*"
+  echo "NETFLASH-FAIL $IMAGE"
+  report FAIL "$*"
+  led mmc0 0; led usr2 0; led usr3 0
+  while :; do led heartbeat 1; sleep 1; led heartbeat 0; sleep 1; done
 }
 
 # The eMMC is the mmcblk whose device type is MMC (an SD card is SD). Its
 # number depends on probe order, so don't assume mmcblk1.
 find_emmc() {
-	n=0
-	while [ $n -lt 20 ]; do
-		for d in /sys/block/mmcblk*; do
-			b="${d##*/}"
-			case "$b" in *boot*|*rpmb*) continue ;; esac
-			if [ "$(cat "$d/device/type" 2>/dev/null)" = MMC ]; then
-				echo "$b"
-				return 0
-			fi
-		done
-		n=$((n + 1))
-		sleep 0.5
-	done
-	return 1
+  n=0
+  while [ $n -lt 20 ]; do
+    for d in /sys/block/mmcblk*; do
+      b="${d##*/}"
+      case "$b" in *boot*|*rpmb*) continue ;; esac
+      if [ "$(cat "$d/device/type" 2>/dev/null)" = MMC ]; then
+        echo "$b"
+        return 0
+      fi
+    done
+    n=$((n + 1))
+    sleep 0.5
+  done
+  return 1
 }
 
 # Prints the first SIZE bytes of the eMMC. No "head -c" or dd count_bytes
 # here: whole MiBs, then whole sectors, then single bytes.
 emmc_image() {
-	full=$((SIZE / MIB))
-	rest=$((SIZE % MIB))
-	secs=$((rest / 512))
-	bytes=$((rest % 512))
-	{
-		dd if="/dev/$EMMC" bs=$MIB count=$full
-		if [ $secs -gt 0 ]; then
-			dd if="/dev/$EMMC" bs=512 skip=$((full * 2048)) count=$secs
-		fi
-		if [ $bytes -gt 0 ]; then
-			dd if="/dev/$EMMC" bs=1 skip=$((full * MIB + secs * 512)) count=$bytes
-		fi
-	} 2>/dev/null
+  full=$((SIZE / MIB))
+  rest=$((SIZE % MIB))
+  secs=$((rest / 512))
+  bytes=$((rest % 512))
+  {
+    dd if="/dev/$EMMC" bs=$MIB count=$full
+    if [ $secs -gt 0 ]; then
+      dd if="/dev/$EMMC" bs=512 skip=$((full * 2048)) count=$secs
+    fi
+    if [ $bytes -gt 0 ]; then
+      dd if="/dev/$EMMC" bs=1 skip=$((full * MIB + secs * 512)) count=$bytes
+    fi
+  } 2>/dev/null
 }
 
 md5() { md5sum | cut -d' ' -f1; }
 
 # Zeroes the eMMC's boot area so the ROM doesn't boot a bad image.
 clear_boot() {
-	dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null && sync
+  dd if=/dev/zero of="/dev/$EMMC" bs=$MIB count=1 2>/dev/null && sync
 }
 
 # Read back from the eMMC itself, not the page cache: sync makes the cached
 # pages clean, so drop_caches can evict them.
 flush() {
-	sync
-	echo 3 > /proc/sys/vm/drop_caches
+  sync
+  echo 3 > /proc/sys/vm/drop_caches
 }
 
 # Zeroes the eMMC's boot hardware partitions (<eMMC>boot0 and boot1), whole,
@@ -142,38 +142,38 @@ flush() {
 # Sets HWBOOT to the partitions it zeroed.
 HWBOOT=""
 clear_hwboot() {
-	for p in boot0 boot1; do
-		b="$EMMC$p"
-		ro="/sys/block/$b/force_ro"
-		if [ ! -d "/sys/block/$b" ]; then
-			echo "netflash: /dev/$EMMC has no $p partition, skipped"
-			continue
-		fi
-		[ -b "/dev/$b" ] || hwboot_fail "/dev/$b is missing from /dev"
-		if ! { echo 0 > "$ro"; } 2>/dev/null; then
-			echo "netflash: /dev/$b can't be made writable (force_ro), skipped"
-			continue
-		fi
-		# Whole 512-byte sectors, the partition's exact size.
-		secs="$(cat "/sys/block/$b/size")"
-		if ! dd if=/dev/zero of="/dev/$b" bs=512 count="$secs" 2>/tmp/dd.err; then
-			err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
-			hwboot_fail "zeroing /dev/$b failed${err:+ ($err)}"
-		fi
-		flush
-		got="$(dd if="/dev/$b" bs=512 count="$secs" 2>/dev/null | md5)"
-		want="$(dd if=/dev/zero bs=512 count="$secs" 2>/dev/null | md5)"
-		[ "$got" = "$want" ] || hwboot_fail "/dev/$b reads back non-zero after zeroing"
-		echo 1 > "$ro" 2>/dev/null
-		echo "netflash: /dev/$b zeroed ($((secs / 2)) KiB)"
-		HWBOOT="${HWBOOT:+$HWBOOT }$b"
-	done
+  for p in boot0 boot1; do
+    b="$EMMC$p"
+    ro="/sys/block/$b/force_ro"
+    if [ ! -d "/sys/block/$b" ]; then
+      echo "netflash: /dev/$EMMC has no $p partition, skipped"
+      continue
+    fi
+    [ -b "/dev/$b" ] || hwboot_fail "/dev/$b is missing from /dev"
+    if ! { echo 0 > "$ro"; } 2>/dev/null; then
+      echo "netflash: /dev/$b can't be made writable (force_ro), skipped"
+      continue
+    fi
+    # Whole 512-byte sectors, the partition's exact size.
+    secs="$(cat "/sys/block/$b/size")"
+    if ! dd if=/dev/zero of="/dev/$b" bs=512 count="$secs" 2>/tmp/dd.err; then
+      err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
+      hwboot_fail "zeroing /dev/$b failed${err:+ ($err)}"
+    fi
+    flush
+    got="$(dd if="/dev/$b" bs=512 count="$secs" 2>/dev/null | md5)"
+    want="$(dd if=/dev/zero bs=512 count="$secs" 2>/dev/null | md5)"
+    [ "$got" = "$want" ] || hwboot_fail "/dev/$b reads back non-zero after zeroing"
+    echo 1 > "$ro" 2>/dev/null
+    echo "netflash: /dev/$b zeroed ($((secs / 2)) KiB)"
+    HWBOOT="${HWBOOT:+$HWBOOT }$b"
+  done
 }
 
 hwboot_fail() {
-	echo 1 > "$ro" 2>/dev/null
-	clear_boot
-	fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
+  echo 1 > "$ro" 2>/dev/null
+  clear_boot
+  fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
 }
 
 echo "== netflash $IMAGE $STAMP (flasher) =="
@@ -187,7 +187,7 @@ EMMC_BYTES=$(($(cat "/sys/block/$EMMC/size") * 512))
 EMMC_MIB=$((EMMC_BYTES / MIB))
 echo "netflash: eMMC is /dev/$EMMC, $EMMC_MIB MiB"
 if [ "$SIZE" -gt "$EMMC_BYTES" ]; then
-	fail "image is $((SIZE / MIB)) MiB, the eMMC only $EMMC_MIB MiB; nothing was written"
+  fail "image is $((SIZE / MIB)) MiB, the eMMC only $EMMC_MIB MiB; nothing was written"
 fi
 
 # Stream: HTTP -> zstd -> the eMMC from 0, with no copy in RAM. pipefail
@@ -197,17 +197,17 @@ echo "netflash: writing $FILE ($SIZE_H raw) to /dev/$EMMC, do not power off"
 # Progress from the eMMC's sectors-written counter (it lags behind the page
 # cache, and includes anything written since boot).
 (
-	while sleep 15; do
-		set -- $(cat "/sys/block/$EMMC/stat")
-		echo "netflash: $(($7 * 512 / MIB)) MiB of $SIZE_H written"
-	done
+  while sleep 15; do
+    set -- $(cat "/sys/block/$EMMC/stat")
+    echo "netflash: $(($7 * 512 / MIB)) MiB of $SIZE_H written"
+  done
 ) &
 PROGRESS=$!
 set -o pipefail
 if ! wget -q -O - "$BASE/$FILE" | zstd -dcq | dd of="/dev/$EMMC" bs=$MIB 2>/tmp/dd.err; then
-	err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
-	clear_boot
-	fail "download or write failed${err:+ ($err)}; the eMMC is partly written, its boot area is cleared"
+  err="$(sed -n '/^dd:/{p;q}' /tmp/dd.err 2>/dev/null)"
+  clear_boot
+  fail "download or write failed${err:+ ($err)}; the eMMC is partly written, its boot area is cleared"
 fi
 set +o pipefail
 flush
@@ -217,8 +217,8 @@ echo "netflash: $SIZE_H written in $(($(uptime_s) - T0)) s, verifying"
 
 GOT="$(emmc_image | md5)"
 if [ "$GOT" != "$MD5" ]; then
-	clear_boot
-	fail "verify failed: md5 $GOT, expected $MD5 (the eMMC holds a bad image, its boot area is cleared)"
+  clear_boot
+  fail "verify failed: md5 $GOT, expected $MD5 (the eMMC holds a bad image, its boot area is cleared)"
 fi
 echo "netflash: md5 verified, clearing the boot hardware partitions"
 
@@ -229,9 +229,9 @@ echo "NETFLASH-OK $IMAGE crc32 $CRC"
 report OK "md5 $MD5 verified, ${HWBOOT:-no boot partitions} zeroed"
 
 if [ "$SYSBOOT" = "1c" ]; then
-	echo "netflash: resetting into the new image"
-	sync
-	reboot -f
+  echo "netflash: resetting into the new image"
+  sync
+  reboot -f
 fi
 echo "NETFLASH: power-cycle the board with S2 released to boot the eMMC (SYSBOOT $SYSBOOT)"
 while :; do sleep 3600; done

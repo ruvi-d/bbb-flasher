@@ -26,10 +26,10 @@ usage() { awk 'NR == 1 { next } !/^#/ { exit } { print }' "$0" | sed 's/^# \{0,1
 
 DETACH=""
 case "${1:-}" in
-	-h|--help) usage; exit 0 ;;
-	-d) DETACH=-d ;;
-	"") ;;
-	*) usage >&2; exit 1 ;;
+  -h|--help) usage; exit 0 ;;
+  -d) DETACH=-d ;;
+  "") ;;
+  *) usage >&2; exit 1 ;;
 esac
 
 BBB_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,20 +42,20 @@ BBB_UID="$(id -u)" BBB_GID="$(id -g)"
 export BBB_UID BBB_GID
 
 if [ ! -f "$BBB_TFTP_ROOT/recovery/recovery.yaml" ]; then
-	echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <flasher-dir> <image> first" >&2
-	exit 1
+  echo "$BBB_TFTP_ROOT/recovery/recovery.yaml missing: run ./stage.sh <recovery-dir> <flasher-dir> <image> first" >&2
+  exit 1
 fi
 for c in bbb-flash-server bbb-flash-http; do
-	if [ "$(docker inspect -f '{{.State.Running}}' $c 2>/dev/null)" != "true" ]; then
-		echo "WARNING: $c is not running, so recovered boards can't flash." >&2
-		echo "         Start it with: sudo ./setup.sh start <iface>" >&2
-	fi
+  if [ "$(docker inspect -f '{{.State.Running}}' $c 2>/dev/null)" != "true" ]; then
+    echo "WARNING: $c is not running, so recovered boards can't flash." >&2
+    echo "         Start it with: sudo ./setup.sh start <iface>" >&2
+  fi
 done
 
 mkdir -p "$BBB_DIR/logs"
 cd "$BBB_DIR"
 if [ -n "$DETACH" ]; then
-	exec docker compose --profile usb up -d --build usb-station
+  exec docker compose --profile usb up -d --build usb-station
 fi
 # Foreground; compose stops the container on Ctrl-C.
 exec docker compose --profile usb up --build --abort-on-container-exit usb-station
