@@ -23,6 +23,10 @@
 # environment (the OTA build keeps its A/B state there). If they can't be
 # zeroed, it's a failure, and the boot area is cleared as above.
 #
+# Last, if stage.sh was given a post-install script, it runs that: see
+# run_post_install. A failing script fails the flash, and the boot area is
+# cleared as above.
+#
 # On ANY failure it halts with NETFLASH-FAIL and never returns or reboots.
 # Power-cycle into recovery to retry. Every outcome is POSTed to the host's
 # /report, which appends it to logs/flash-reports.log.
@@ -34,6 +38,8 @@ CRC='@CRC@'
 MD5='@MD5@'
 SIZE=@SIZE@
 SIZE_H='@SIZE_H@'
+# Name of the post-install script, empty if there is none.
+POST='@POST@'
 
 BASE="$BBBFLASH_BASE"
 MIB=1048576
@@ -176,6 +182,71 @@ hwboot_fail() {
   fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it with the old U-Boot environment"
 }
 
+# The post-install script given to stage.sh, which puts its text in place of
+# the marker line.
+write_post_install() {
+  cat > /tmp/post-install.sh <<'__BBBFLASH_POST_INSTALL_END__'
+#__BBBFLASH_POST_INSTALL__
+__BBBFLASH_POST_INSTALL_END__
+}
+
+# Makes the kernel read the new partition table: writing the whole disk does
+# not, and there is no blockdev or partprobe here. Detaching the eMMC from
+# its block driver and attaching it again does. The kernel names it after its
+# host controller, so the name should stay, but look it up again anyway.
+rescan_emmc() {
+  card="$(readlink -f "/sys/block/$EMMC/device")"
+  card="${card##*/}"
+  drv=/sys/bus/mmc/drivers/mmcblk
+  { echo "$card" > "$drv/unbind"; } 2>/dev/null || return 1
+  { echo "$card" > "$drv/bind"; } 2>/dev/null || return 1
+  new="$(find_emmc)" || return 1
+  EMMC="$new"
+  n=0
+  while [ ! -b "/dev/${EMMC}p1" ]; do
+    [ $n -lt 20 ] || return 1
+    n=$((n + 1))
+    sleep 0.5
+  done
+}
+
+# Unmounts what the post-install script left mounted, newest first: every
+# mount after the first MOUNTS ones.
+MOUNTS=""
+unmount_rest() {
+  [ -n "$MOUNTS" ] || return 0
+  rc=0
+  for m in $(awk -v n="$MOUNTS" 'NR > n { a[++i] = $2 } END { while (i) print a[i--] }' /proc/mounts); do
+    umount "$m" || rc=1
+  done
+  return $rc
+}
+
+# Runs the image's post-install script, if any, with busybox sh in a process
+# of its own. It gets BBBFLASH_EMMC=/dev/mmcblkN, with the new image's
+# partitions at ${BBBFLASH_EMMC}p1 and so on. Exit status 0 is success.
+run_post_install() {
+  [ -n "$POST" ] || return 0
+  echo "netflash: running post-install script $POST"
+  rescan_emmc || post_fail "could not re-read the partition table for the post-install script"
+  write_post_install || post_fail "could not write the post-install script to /tmp"
+  MOUNTS="$(wc -l < /proc/mounts)"
+  BBBFLASH_EMMC="/dev/$EMMC" sh /tmp/post-install.sh < /dev/null ||
+    post_fail "post-install script $POST failed with status $?"
+  unmount_rest || post_fail "could not unmount what post-install script $POST left mounted"
+  sync
+  echo "netflash: post-install script done"
+}
+
+post_fail() {
+  unmount_rest
+  # -b: without the device node, dd would create a plain file in /dev.
+  if [ -b "/dev/$EMMC" ] && clear_boot; then
+    fail "$*; the image was verified, but the eMMC boot area is cleared so the board does not boot it half set up"
+  fi
+  fail "$*; the image was verified, but the eMMC boot area could NOT be cleared: the board may boot it half set up"
+}
+
 echo "== netflash $IMAGE $STAMP (flasher) =="
 led heartbeat 1; led mmc0 0; led usr2 0; led usr3 0
 
@@ -223,10 +294,11 @@ fi
 echo "netflash: md5 verified, clearing the boot hardware partitions"
 
 clear_hwboot
+run_post_install
 
 led heartbeat 1; led mmc0 1; led usr2 1; led usr3 1
 echo "NETFLASH-OK $IMAGE crc32 $CRC"
-report OK "md5 $MD5 verified, ${HWBOOT:-no boot partitions} zeroed"
+report OK "md5 $MD5 verified, ${HWBOOT:-no boot partitions} zeroed${POST:+, post-install $POST done}"
 
 if [ "$SYSBOOT" = "1c" ]; then
   echo "netflash: resetting into the new image"

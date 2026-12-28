@@ -2,7 +2,7 @@
 # Stage a disk image, the recovery bootloaders and the flasher into the
 # TFTP/HTTP root served on the flashing LAN.
 #
-# Usage: ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [tftp-root]
+# Usage: ./stage.sh [-h] <recovery-dir> <flasher-dir> <image> [post-install]
 #
 #   <recovery-dir>  the recovery U-Boot the USB station loads:
 #                     u-boot-spl.bin, u-boot.img
@@ -14,15 +14,19 @@
 #   <image>         whole-disk image to write to the eMMC from sector 0,
 #                   zstd-compressed: the .wic.zst Yocto deploys. Symlinks
 #                   are followed.
-#   [tftp-root]     defaults to BBB_TFTP_ROOT from bbb-flasher.conf
+#   [post-install]  script the board runs once the image is written and
+#                   verified, for example to generate its SSH host key. Made
+#                   for one image: see "Post-install scripts" in README.md.
+#                   Without it, none runs.
 #
 # The board streams the image over HTTP and writes it as it arrives, so the
 # only limit is the eMMC: the raw image must fit (about 3.5 GiB on a 4 GB BBB).
 #
-# Produces in <tftp-root>:
+# Produces in BBB_TFTP_ROOT (from bbb-flasher.conf, or the environment):
 #   bbb-<crc32>.img.zst        a copy of the image, named by the CRC32 of
 #                              its raw contents
-#   flash-<crc32>.sh           flash.sh.in filled in for this image (HTTP)
+#   flash-<crc32>.sh           flash.sh.in filled in for this image, with
+#                              the post-install script inside (HTTP)
 #   netflash.scr               netflash.cmd.in filled in, mkimage'd (TFTP)
 #   netflash.cmd               the same script as text, for reference
 #   recovery/u-boot-spl.bin    first stage for the USB station
@@ -52,8 +56,9 @@ YOCTO_HINT="In Yocto, \"bitbake bbb-recovery\" (meta-hockey) deploys both to
 tmp/deploy/images/beaglebone-yocto/bbb-recovery/{recovery,flasher}."
 
 [ $# -ge 3 ] && [ $# -le 4 ] || { usage >&2; exit 1; }
-# The host side below re-runs this in the container with all four.
-REC="$1" FLASHER="$2" IMG="$3" TFTP="${4:-$BBB_TFTP_ROOT}"
+# The host side below re-runs this in the container with the same arguments,
+# and BBB_TFTP_ROOT set to where the TFTP root is mounted there.
+REC="$1" FLASHER="$2" IMG="$3" POST="${4:-}" TFTP="$BBB_TFTP_ROOT"
 
 # --- host side: re-run this script inside the toolbox container ----------
 if [ -z "${BBB_STAGE_INNER:-}" ]; then
@@ -75,6 +80,12 @@ $YOCTO_HINT"
   [ "$(od -An -tx1 -N4 "$IMG" | tr -d ' \n')" = 28b52ffd ] ||
     die "image '$IMG' is not zstd-compressed: give the .wic.zst Yocto deploys
 (or compress a raw image first: zstd <image>)"
+  if [ -n "$POST" ]; then
+    [ ! -d "$POST" ] || die "'$POST' is a directory: the fourth argument is the post-install script
+(to stage into another TFTP root, set BBB_TFTP_ROOT=<dir> in the environment)"
+    [ -f "$POST" ] || die "post-install script '$POST' not found"
+    [ -s "$POST" ] || die "post-install script '$POST' is empty"
+  fi
   case "$BBB_HTTP_PORT" in ''|*[!0-9]*) die "BBB_HTTP_PORT must be a number, got '$BBB_HTTP_PORT'" ;; esac
   REC="$(cd "$REC" && pwd)"
   FLASHER="$(cd "$FLASHER" && pwd)"
@@ -82,6 +93,11 @@ $YOCTO_HINT"
   # Only for display, in the U-Boot and flash scripts: keep it to
   # characters that need no quoting in sed, hush or sh.
   NAME="$(basename "$IMG" | tr -c 'A-Za-z0-9._+\n-' '_')"
+  POST_NAME=""
+  if [ -n "$POST" ]; then
+    POST_NAME="$(basename "$POST" | tr -c 'A-Za-z0-9._+\n-' '_')"
+    POST="$(readlink -f "$POST")"
+  fi
   mkdir -p "$TFTP"
   TFTP="$(cd "$TFTP" && pwd)"
   # Cheap when nothing changed; picks up Dockerfile changes.
@@ -93,16 +109,19 @@ $YOCTO_HINT"
     die "Building the bbb-flasher-server image failed"
   fi
   docker run --rm --user "$(id -u):$(id -g)" \
-    -e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" -e BBB_HTTP_PORT="$BBB_HTTP_PORT" \
+    -e BBB_STAGE_INNER=1 -e BBB_IMAGE_NAME="$NAME" -e BBB_POST_NAME="$POST_NAME" \
+    -e BBB_HTTP_PORT="$BBB_HTTP_PORT" -e BBB_TFTP_ROOT=/tftp \
     -v "$BBB_DIR:/work:ro" -v "$REC:/recovery:ro" -v "$FLASHER:/flasher:ro" \
-    -v "$IMG:/image:ro" -v "$TFTP:/tftp" \
-    --entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /flasher /image /tftp
+    -v "$IMG:/image:ro" -v "$TFTP:/tftp" ${POST:+-v "$POST:/post-install:ro"} \
+    --entrypoint /bin/sh bbb-flasher-server /work/stage.sh /recovery /flasher /image \
+    ${POST:+/post-install}
   echo "Staged in $TFTP"
   exit 0
 fi
 
 # --- container side ---------------------------------------------------------
 NAME="${BBB_IMAGE_NAME:-image}"
+POST_NAME="${BBB_POST_NAME:-}"
 for f in u-boot-spl.bin u-boot.img; do
   [ -s "$REC/$f" ] || die "$REC/$f is missing or empty"
 done
@@ -120,6 +139,15 @@ esac
   echo "WARNING: $FLASHER/zImage is not an ARM zImage" >&2
 [ "$(od -An -tx1 -N4 "$FLASHER/initramfs.cpio.zst" | tr -d ' \n')" = 28b52ffd ] ||
   echo "WARNING: $FLASHER/initramfs.cpio.zst is not zstd-compressed" >&2
+
+# The lines in flash.sh.in that the post-install script goes between.
+POST_MARK='#__BBBFLASH_POST_INSTALL__'
+POST_END='__BBBFLASH_POST_INSTALL_END__'
+if [ -n "$POST" ]; then
+  sh -n "$POST" || die "post-install script $POST_NAME has a syntax error"
+  ! grep -qxF "$POST_END" "$POST" ||
+    die "post-install script $POST_NAME contains the line $POST_END, which would end it early"
+fi
 
 mkdir -p "$TFTP/recovery" "$TFTP/flasher"
 tmp="$TFTP/.stage.$$"
@@ -173,6 +201,7 @@ render() {
       -e "s/@HTTP_PORT@/$BBB_HTTP_PORT/g" \
       -e "s/@IMAGE@/$NAME/g" \
       -e "s/@STAMP@/$STAMP/g" \
+      -e "s/@POST@/$POST_NAME/g" \
       "$1" > "$2"
   if grep -q '@[A-Z_]*@' "$2"; then
     echo "unfilled placeholder in $(basename "$1"):" >&2
@@ -182,6 +211,12 @@ render() {
 }
 render "$BBB_DIR/netflash.cmd.in" "$tmp/netflash.cmd"
 render "$BBB_DIR/flash.sh.in" "$tmp/$SCRIPT"
+if [ -n "$POST" ]; then
+  # After render, so that it leaves any @...@ in the post-install script alone.
+  grep -qxF "$POST_MARK" "$tmp/$SCRIPT" || die "flash.sh.in has no $POST_MARK line"
+  sed -e "/^$POST_MARK\$/{" -e "r $POST" -e d -e '}' "$tmp/$SCRIPT" > "$tmp/$SCRIPT.post"
+  mv "$tmp/$SCRIPT.post" "$tmp/$SCRIPT"
+fi
 sh -n "$tmp/$SCRIPT" || die "rendered $SCRIPT has a syntax error"
 mkimage -A arm -O linux -T script -C none -n "netflash $STAMP" \
   -d "$tmp/netflash.cmd" "$tmp/netflash.scr" >/dev/null
@@ -244,6 +279,7 @@ if [ -d "$TFTP/recovery/flasher" ]; then
   fi
 fi
 
+echo "Post-install: ${POST_NAME:-none}"
 echo "Zstd:   $((ZSIZE / 1024 / 1024)) MiB"
 echo "Built:  $STAMP"
 echo "Raw:    $SIZE bytes"

@@ -31,6 +31,7 @@ BBB: flasher Linux in RAM (busybox initramfs)
           │ 5. wget bbb-<crc32>.img.zst | zstd -d → eMMC
           │    read back → md5   (any failure: clear the eMMC boot area)
           │    zero eMMC boot0/boot1 (old U-Boot environment, OTA state)
+          │    run the image's post-install script, if stage.sh was given one
           │ 6. NETFLASH-OK → report → reset into the new image  (any failure: NETFLASH-FAIL, halt)
           ▼
 eMMC: MLO, U-Boot, kernel, rootfs
@@ -74,7 +75,7 @@ bootloader on the eMMC prints plain `2026.01`.
 | `usb-station.sh` | Runs snagrecover in a container: loads the recovery U-Boot into boards in USB boot mode | no (docker group) |
 | `bbb-flasher.conf` | Shared settings: LAN addresses, HTTP port, TFTP root, snagboot version. Not the NIC (an argument to `setup.sh start`), nor the image, recovery U-Boot and flasher (arguments to `stage.sh`). | |
 | `netflash.cmd.in` | Template for the U-Boot script that boots the flasher | |
-| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, report | |
+| `flash.sh.in` | Template for the flash script the flasher runs: stream, write, verify, clear the eMMC boot partitions, run the post-install script, report | |
 | `recovery.yaml` | snagrecover firmware config, staged next to the binaries | |
 | `server/httpd.py` | The HTTP server: serves `tftproot/` to the flasher and logs each board's result | |
 | `server/`, `usb-station/`, `docker-compose.yml` | The three containers (`server` and `http` share one image) | |
@@ -137,7 +138,7 @@ sudo, since the containers write there as root.
 ## Stage an image
 
 ```sh
-./stage.sh <recovery-dir> <flasher-dir> <image>
+./stage.sh <recovery-dir> <flasher-dir> <image> [post-install]
 ```
 
 For example, our Yocto build:
@@ -159,6 +160,12 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
   tarball, and it must be zstd-compressed: the `.wic.zst` Yocto deploys.
   Anything else is refused (compress a raw image with `zstd <image>`
   first). Symlinks are followed.
+- `[post-install]` is an optional script that the board runs once the image is
+  written and verified (see [Post-install scripts](#post-install-scripts)).
+  `stage.sh` prints its name, or `Post-install: none`.
+
+To stage into another directory than `tftproot/`, set `BBB_TFTP_ROOT=<dir>` in
+the environment.
 
 The board decompresses with zstd as it writes, so the image is copied as
 is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
@@ -180,6 +187,39 @@ nothing is ever served half-copied or names a file that isn't there yet.
 The image and flash script the previous `netflash.scr` named are kept, so a
 board that fetched the old script just before still finds them. Older ones
 are removed.
+
+### Post-install scripts
+
+Some setup can't be in the image because it differs per board, such as SSH
+host keys. A post-install script does it at flash time. It is made for one
+image, whose partition layout it knows, so it belongs with that image and not
+in this repo. Our OTA build (`bbb-ota` in yocto-hockey-poky) deploys one next
+to its image, which generates the board's SSH host key on the data partition:
+
+```sh
+D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb-ota/build/tmp/deploy/images/beaglebone-yocto
+./stage.sh $D/bbb-recovery/recovery $D/bbb-recovery/flasher \
+    $D/hockey-ota-image-beaglebone-yocto.rootfs.wic.zst \
+    $D/hockey-ota-image-beaglebone-yocto.rootfs.post-install.sh
+```
+
+`stage.sh` copies the script into `flash-<crc32>.sh`, so run `stage.sh` again
+after changing it. On the board, after the verify and the clearing of the boot
+partitions:
+
+- The script runs as a separate process, with the flasher's busybox `sh` (see
+  the limits [below](#changing-how-boards-are-flashed)), as root and with no
+  input. Its output goes to the console.
+- `BBBFLASH_EMMC` is the eMMC, for example `/dev/mmcblk1`, and the new image's
+  partitions are `${BBBFLASH_EMMC}p1` and so on. The flasher kernel mounts ext4
+  and vfat.
+- To use the image's own programs, mount its root filesystem and `chroot` into
+  it, instead of adding them to the flasher.
+- Whatever it leaves mounted is unmounted for it.
+- Exit status 0 is success. Anything else is a `NETFLASH-FAIL`, and the eMMC's
+  boot area is cleared, as for a failed verify. A script whose work is
+  optional should end with `exit 0`.
+- There is no time limit: a script that hangs leaves the board waiting.
 
 ### Changing how boards are flashed
 
@@ -291,8 +331,8 @@ it in.
 | USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
 | USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
-| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC), and the eMMC boot partitions zeroed; resets by itself, or asks for a power-cycle (S2 path) |
-| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify or boot-partition clear failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
+| USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC), the eMMC boot partitions zeroed, and the post-install script (if any) done; resets by itself, or asks for a power-cycle (S2 path) |
+| USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the post-install script failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify, boot-partition clear or post-install script failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
 
 In the flasher, the LEDs need the kernel's LED class, which `meta-hockey`'s
