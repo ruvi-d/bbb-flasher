@@ -18,6 +18,7 @@ Host PC
  ├─ http container (httpd.py): HTTP on the flashing NIC's address
  │     tftproot/flash-<crc32>.sh      flash script made by stage.sh
  │     tftproot/bbb-<crc32>.img.zst   the image, named by its CRC
+ │     tftproot/bbb-<crc32>-<crc32>.bmap  the image's bmap
  │     tftproot/post-<crc32>-<crc32>.sh  the post-install script, if any
  │     POST /report → logs/flash-reports.log
  └─ usb-station container (snagrecover)
@@ -29,7 +30,8 @@ BBB: recovery U-Boot in RAM
           ▼
 BBB: flasher Linux in RAM (busybox initramfs)
           │ 4. wget flash-<crc32>.sh → run it
-          │ 5. wget bbb-<crc32>.img.zst | zstd -d → eMMC
+          │ 5. zero the image's area with TRIM
+          │    wget bbb-<crc32>.img.zst | zstd -d | bmaptool → eMMC
           │    read back → md5   (any failure: clear the eMMC boot area)
           │    zero eMMC boot0/boot1 (old U-Boot environment, OTA state)
           │    run the image's post-install script, if stage.sh was given one
@@ -52,7 +54,7 @@ Ours comes from `meta-hockey` in
 
 The flasher is its own kernel (`linux-yocto-flasher`: linux-yocto plus
 `flasher.cfg`, which builds in what the flasher needs and pins the watchdog
-handling it relies on) with a busybox + zstd initramfs
+handling it relies on) with a busybox + zstd + bmaptool initramfs
 (`bbb-flasher-initramfs`). Its `/init` only fetches the flash script named
 on the kernel command line and runs it. All the flash logic is in that
 script, rendered by `stage.sh` from `flash.sh.in`, so changing how boards
@@ -160,7 +162,9 @@ D=~/projects/yocto-hockey-poky/bitbake-builds/hockey-bbb/build/tmp/deploy/images
   whole-disk image (MBR, bootloader, partitions), not a rootfs or a
   tarball, and it must be zstd-compressed: the `.wic.zst` Yocto deploys.
   Anything else is refused (compress a raw image with `zstd <image>`
-  first). Symlinks are followed.
+  first). Symlinks are followed. Its bmap must be next to it (the
+  `.wic.bmap` Yocto deploys): see
+  [Writing only the blocks that hold data](#writing-only-the-blocks-that-hold-data).
 - `[post-install]` is an optional script that the board runs once the image is
   written and verified (see [Post-install scripts](#post-install-scripts)).
   `stage.sh` prints its name, or `Post-install: none`.
@@ -171,7 +175,8 @@ the environment.
 The board decompresses with zstd as it writes, so the image is copied as
 is, to `tftproot/bbb-<crc32>.img.zst`, named by the CRC32 of the raw image,
 next to `tftproot/flash-<crc32>.sh`, the flash script for it, which holds
-the raw size and MD5. `netflash.scr` names that flash script. The digests
+the raw size, which blocks to write and their MD5. `netflash.scr` names that
+flash script. The digests
 and `mkimage` run inside the server image, so the host needs no
 `u-boot-tools` or `zstd`. The image is rebuilt if its Dockerfile
 changed.
@@ -189,6 +194,36 @@ It then removes the images and scripts of earlier runs. A board that is
 already downloading its image finishes normally. One that has fetched the old
 `netflash.scr` but not got that far (it is still booting the flasher) ends in
 `NETFLASH-FAIL`: power-cycle it into recovery to flash the new image.
+
+### Writing only the blocks that hold data
+
+Most of a disk image can be empty: our OTA image is 2208 MiB, of which 134 MiB
+hold data. Yocto lists the blocks that do in a bmap, `<image>.wic.bmap`, next
+to `<image>.wic.zst`. `stage.sh` takes it from there (after following
+symlinks) and prints `Bmap: the board writes only the 134 MiB that hold data`.
+The board still streams the image, with nothing image-sized held in RAM, but
+it:
+
+1. zeroes the image's area of the eMMC with TRIM (`blkdiscard -z`);
+2. writes only the blocks in the bmap, with `bmaptool`;
+3. reads back only those blocks, and checks their MD5.
+
+The zeroing matters: the image relies on its empty blocks being zeros, and on a
+reflashed board they would otherwise hold the previous install's data.
+`stage.sh` checks that every block the bmap leaves out is zero in the image, so
+the eMMC ends up with exactly the image.
+
+There is no other way to write an image:
+- `stage.sh` refuses an image that has no bmap next to it, or whose bmap
+  doesn't match it. For an image that isn't from Yocto, make the bmap before
+  compressing it: `bmaptool create -o disk.img.bmap disk.img`, then
+  `zstd disk.img`.
+- A flasher without `bmaptool` or `blkdiscard` ends in `NETFLASH-FAIL` before
+  it writes anything. Rebuild it with `bitbake bbb-recovery` and run `stage.sh`
+  again.
+- An eMMC that can't zero blocks with TRIM (its
+  `/sys/block/mmcblkN/queue/write_zeroes_max_bytes` is 0) also ends in
+  `NETFLASH-FAIL` before anything is written.
 
 ### Post-install scripts
 
@@ -237,8 +272,8 @@ board that enters recovery runs it. The flasher's busybox is minimal: no
 and `seek`. It halts on any failure and must never return or reboot after a
 partial write.
 
-The script streams the image straight to the eMMC from offset 0, then reads
-it back and checks its MD5. If the write or the verify fails, it zeroes the
+The script streams the image straight to the eMMC, then reads back what it
+wrote and checks its MD5. If the write or the verify fails, it zeroes the
 eMMC's first MiB (the MBR and the four raw-boot slots the AM335x ROM checks,
 at 0, 128, 256 and 384 KiB), so the board falls through to USB boot instead
 of booting a bad image. A flash cut short by power loss or a reset gets no
@@ -283,9 +318,10 @@ Then put the board into USB boot mode in one of two ways.
 2. Hold S2, the button near the SD slot, and plug the mini-USB into the
    host. Release S2 after a second.
 3. The station logs `RECOVERED` within about 10 s. The recovery U-Boot then
-   fetches the flasher over TFTP (about 12 MiB at about 3 MiB/s) and boots
+   fetches the flasher over TFTP (about 28 MiB at about 3 MiB/s) and boots
    it, and the flasher streams, writes and verifies the image. Measured on a
-   4 GB BBB: about 30 s from `RECOVERED` to `NETFLASH-OK` for a 75 MiB
+   4 GB BBB before bmap support, when the whole image was written (and the
+   flasher was 12 MiB): about 30 s from `RECOVERED` to `NETFLASH-OK` for a 75 MiB
    image (24 MiB as zstd), and about 2.5 minutes for a 675 MiB
    image that didn't compress (624 MiB as zstd, written in 119 s, verified
    in 27 s). The flash script prints progress every 15 s.
@@ -337,7 +373,7 @@ it in.
 |---|---|
 | USR0 on, `== netflash <image> <date> ==` | netflash running in the recovery U-Boot: fetching the flasher |
 | USR0 on, kernel log, then `== netflash <image> <date> (flasher) ==` | the flasher booted and runs the flash script |
-| USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s |
+| USR0 on, `netflash: <n> MiB of <size> written` | writing, every 15 s; `<size>` is only the blocks that hold data |
 | USR0–3 on, `NETFLASH-OK <image> crc32 <crc>` | written and verified (MD5 read back from the eMMC), the eMMC boot partitions zeroed, and the post-install script (if any) done; resets by itself, or asks for a power-cycle (S2 path) |
 | USR0 blinking, `NETFLASH-FAIL` | the flasher couldn't be fetched or booted, or the download, write or verify failed, or the eMMC boot partitions couldn't be zeroed, or the post-install script failed, or the image doesn't fit the eMMC. The line before says which. The board halts on purpose. If the write, verify, boot-partition clear or post-install script failed, the eMMC boot area is cleared (the message says so), so a power-cycle without S2 also lands in USB boot; otherwise power-cycle into recovery (S2 + USB) to retry. |
 | `BOOTP broadcast n` repeating | recovery U-Boot gets no DHCP answer: dnsmasq isn't running or the cable is out. It keeps retrying and continues on its own once DHCP is back. |
