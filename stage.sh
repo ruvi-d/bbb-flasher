@@ -159,89 +159,14 @@ mkdir "$tmp"
 trap 'rm -rf "$tmp"' EXIT
 
 echo "Image:  $NAME"
-# One pass over the raw image: its size, the CRC32 that names the staged
-# files, and whether the first sector has an MBR boot signature. Decompressing it also proves the board's
-# zstd (the same CLI, the same default memory limit) can read it.
-#
-# Also what the flash script needs from the bmap: the block size, the number of
-# blocks in the image and of those mapped, the MD5 of the mapped blocks, which
-# the board checks after writing, and their ranges. The board zeroes the blocks
-# that aren't mapped and never compares them with the image, so check here that
-# they are zeros. A bmap that fails this, or that bmaptool would refuse, is an
-# error, printed as "BAD <reason>" once all of the image is read, so that a
-# corrupt image is reported as such.
+# One pass over the raw image: check_bmap.py checks the bmap against it and
+# prints its size, its CRC32, which names the staged files, and what the flash
+# script needs from the bmap, or "BAD <reason>" if the two don't match.
+# Decompressing it also proves the board's zstd (the same CLI, the same default
+# memory limit) can read it.
 set -o pipefail
-OUT="$(zstd -dcq -- "$IMG" | python3 -Ic '
-import hashlib, re, sys, zlib
-import xml.etree.ElementTree as ET
-
-def load_bmap(path):
-    raw = open(path, "rb").read()
-    xml = ET.fromstring(raw)
-    text = lambda tag: xml.find(tag).text.strip()
-    if xml.get("version") != "2.0":
-        raise ValueError("format version %s, not 2.0" % xml.get("version"))
-    want = text("BmapFileChecksum")
-    zeroed = raw.replace(want.encode(), b"0" * len(want), 1)
-    if hashlib.new(text("ChecksumType"), zeroed).hexdigest() != want:
-        raise ValueError("its own checksum is wrong")
-    size, block, blocks = int(text("ImageSize")), int(text("BlockSize")), int(text("BlocksCount"))
-    ranges, end = [], 0
-    for r in xml.find("BlockMap").findall("Range"):
-        first, last = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", r.text.strip()).groups()
-        first, last = int(first), int(last or first)
-        if not end <= first <= last < blocks:
-            raise ValueError("bad or unsorted range %d-%d" % (first, last))
-        ranges.append((first, last - first + 1))
-        end = last + 1
-    if block < 512 or block % 512 or blocks != -(-size // block):
-        raise ValueError("inconsistent sizes")
-    if not ranges or sum(n for _, n in ranges) != int(text("MappedBlocksCount")):
-        raise ValueError("wrong number of mapped blocks")
-    return size, block, blocks, ranges
-
-size = crc = 0
-mapped_md5 = hashlib.md5()
-mbr = b""
-
-def read(n):
-    "Yields the next n bytes of the image, or fewer at its end."
-    global size, crc, mbr
-    while n > 0 and (buf := sys.stdin.buffer.read(min(n, 1 << 20))):
-        if size < 512:
-            mbr = (mbr + buf)[:512]
-        size += len(buf)
-        crc = zlib.crc32(buf, crc)
-        n -= len(buf)
-        yield buf
-
-bmap, problem = None, ""
-try:
-    bmap = load_bmap(sys.argv[1])
-except Exception as e:
-    problem = "it is not a valid bmap (%s)" % e
-if bmap:
-    bmap_size, block, blocks, ranges = bmap
-    for first, n in ranges + [(blocks, 0)]:
-        for buf in read(first * block - size):
-            if buf.count(0) != len(buf):
-                problem = "blocks that it leaves out are not zeros"
-        for buf in read(n * block):
-            mapped_md5.update(buf)
-for buf in read(1 << 62):
-    pass
-if bmap:
-    if size != bmap_size:
-        problem = "it is for an image of %d bytes, not %d" % (bmap_size, size)
-    # The board reads whole blocks.
-    if sum(ranges[-1]) == blocks:
-        mapped_md5.update(bytes(blocks * block - size if size < blocks * block else 0))
-if problem:
-    print("BAD", problem)
-else:
-    print(size, "%08x" % crc, int(mbr[510:512] == b"\x55\xaa"), block, blocks, sum(n for _, n in ranges), mapped_md5.hexdigest(),
-          *("%d:%d" % r for r in ranges))
-' "$BMAP")" || die "Could not decompress $NAME: truncated or corrupt?"
+OUT="$(zstd -dcq -- "$IMG" | python3 -I "$BBB_DIR/check_bmap.py" "$BMAP")" ||
+  die "Could not decompress $NAME: truncated or corrupt?"
 set +o pipefail
 case "$OUT" in BAD*) die "The bmap next to $NAME doesn't match it: ${OUT#BAD }" ;; esac
 set -- $OUT
