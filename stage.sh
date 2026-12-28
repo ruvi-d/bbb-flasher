@@ -18,7 +18,7 @@
 #                   blocks that the bmap says hold data.
 #   [post-install]  script the board runs once the image is written and
 #                   verified, for example to generate its SSH host key. Made
-#                   for one image: see "Post-install scripts" in README.md.
+#                   for one image: see docs/post-install.md.
 #                   Without it, none runs.
 #
 # The board streams the image over HTTP and writes it as it arrives, so the
